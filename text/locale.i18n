@@ -1,0 +1,19 @@
+{
+  "en": { "active": "en" },
+  "ko": { "active": "ko" },
+  "vi": { "active": "vi" },
+  "ja": { "active": "ja" },
+  "de": { "active": "de" },
+  "pt-BR": { "active": "pt-BR" },
+  "tr": { "active": "tr" },
+  "nl": { "active": "nl" },
+  "ru": { "active": "ru" },
+  "es-ES": { "active": "es-ES" },
+  "fr": { "active": "fr" },
+  "it": { "active": "it" },
+  "zh-hans": { "active": "zh-hans" },
+  "zh-hant": { "active": "zh-hant" },
+  "pl": { "active": "pl" },
+  "th": { "active": "th" },
+  "haw": { "active": "haw" }
+}

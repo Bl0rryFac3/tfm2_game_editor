@@ -1,0 +1,13 @@
+{
+  "name": "Game Editor",
+  "author": "Bl0rryFac3",
+  "version": "1.0.0",
+  "description": "In-game career editor with roster comparisons, saved lists, player traits, contracts, team finances, and a reversible Windows graphics preset.",
+  "last_updated": "2026-12-11",
+  "dependencies": [
+    {
+      "mod_id": "base",
+      "version": "=0.8.0"
+    }
+  ]
+}
