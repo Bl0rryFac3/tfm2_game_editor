@@ -1,4 +1,6 @@
 {
+  "release_contract": "계약 해지",
+  "release_pending_offers": "계약 해지 전에 대기 중인 제안을 처리하세요.",
   "staff_move_note": "현재 역할과 계약 조건을 유지하여 직원을 이동합니다.",
   "staff_pending_offers": "이동하기 전에 대기 중인 제안을 처리하세요.",
   "draft_toggle_favorite": "★ 추가 / 삭제",

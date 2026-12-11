@@ -114,6 +114,7 @@ enum Action {
     NextFieldChoice,
     Preview,
     BulkPreview,
+    Release,
     Transfer,
     ReviewPage(bool),
     Cancel,
@@ -285,6 +286,7 @@ enum PreviewKind {
     Bulk,
     Section,
     Wages,
+    Release,
     Transfer,
 }
 
@@ -697,6 +699,7 @@ impl EditorClient {
             ("next_field_choice".into(), Action::NextFieldChoice),
             ("preview".into(), Action::Preview),
             ("bulk".into(), Action::BulkPreview),
+            ("release_contract".into(), Action::Release),
             ("transfer".into(), Action::Transfer),
             ("review_prev".into(), Action::ReviewPage(false)),
             ("review_next".into(), Action::ReviewPage(true)),
@@ -1644,6 +1647,12 @@ impl State {
                     }
                 }
             }
+            Action::Release => {
+                if let Some(detail) = self.browse.detail.as_ref().filter(|d| d.summary.team_id.is_some()) {
+                    let request = Request::ReleasePreview { kind: detail.summary.kind, id: detail.summary.id };
+                    self.request(ctx, PendingKind::Preview(PreviewKind::Release), request);
+                }
+            }
             Action::Transfer => {
                 if let Some(detail) = self.browse.detail.as_ref()
                     .filter(|detail| detail.summary.kind == RecordKind::Athlete || (detail.summary.kind == RecordKind::Staff && detail.summary.team_id.is_some()))
@@ -2406,12 +2415,18 @@ impl State {
         visible(ctx, "next_field_choice", choice);
         btn_text(ctx, "next_field_choice", t("field_choice_next"));
         visible(ctx, "bulk", bulk && !matches!(section, Section::Traits | Section::Languages));
+        visible(ctx, "release_contract", has_detail && allow_actions && section == Section::Contracts
+            && self.browse.detail.as_ref().is_some_and(|detail| detail.summary.team_id.is_some()));
+        btn_text(ctx, "release_contract", t("release_contract"));
         visible(ctx, "transfer", has_detail && allow_actions && !mastery && (self.kind == RecordKind::Athlete || (self.kind == RecordKind::Staff && self.browse.detail.as_ref().is_some_and(|detail| detail.summary.team_id.is_some()))));
         visible(ctx, "use_roster", has_detail && allow_actions && self.kind == RecordKind::Team);
         visible(ctx, "trait_axis", has_detail && section == Section::Traits && fields > 0);
         visible(ctx, "empty_fields", has_detail && fields == 0);
         text(ctx, "trait_axis", t("playstyle_axis"));
-        text(ctx, "empty_fields", t("no_section_fields"));
+        let free_agent = self.browse.detail.as_ref().is_some_and(|detail| detail.summary.free_agent);
+        text(ctx, "empty_fields", t(if section == Section::Contracts && free_agent {
+            "no_contract"
+        } else { "no_section_fields" }));
         text(ctx, "batch_value_label", t("batch_value"));
         text(ctx, "field_page", &format!("{} {} / {}", t("page"),
             self.browse.field_page + 1, fields.div_ceil(FIELD_ROWS).max(1)));
@@ -2658,7 +2673,11 @@ impl State {
                     label.into_owned()
                 } else {
                     let old = display_field(locale, &change.label, &change.before);
-                    let proposed = display_field(locale, &change.label, &change.after);
+                    let proposed = if change.label == "release_contract" {
+                        locale.text("no_contract").to_owned()
+                    } else {
+                        display_field(locale, &change.label, &change.after)
+                    };
                     format!("{} · {label}   {old} → {proposed}", change.name)
                 };
                 text(ctx, &node, &short(&summary, 81));
@@ -3066,6 +3085,7 @@ tfm2_game_editor:empty {
     }
     button(&mut source, "scope", (391, 248, 222, 29), false);
     button(&mut source, "mastery_subset", (623, 248, 180, 29), false);
+    button(&mut source, "release_contract", (623, 248, 180, 29), false);
     button(&mut source, "transfer", (823, 248, 195, 29), false);
     button(&mut source, "use_roster", (823, 248, 195, 29), false);
     label(&mut source, "empty_fields", (396, 290, 605, 34), 17, muted, false);

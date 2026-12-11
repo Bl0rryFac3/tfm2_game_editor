@@ -37,3 +37,9 @@ The new picker opened the 14-player Abyss Stalkers roster. A −5 preview affect
 The combined sidebar showed 15 players for Abyss Stalkers. Clicking Adamant Ronin directly in the same sidebar replaced the player list with its 11 players and highlighted that club.
 
 The staff transfer review showed one affected record for 369, from Avalanche Giants to Abyss Stalkers. After Apply and Refresh, the staff list and detail header both showed Abyss Stalkers. The role still read HeadCoach. This check covers the current session. Save/reload and both clubs' payroll and coaching assignments still require verification.
+
+### End contract and persistence
+
+Under Players or Staff, select a signed record and open Contracts → End contract. Review the club-to-free-agent change before Apply. The server checks the full contract again and rejects unresolved recruitment or transfer offers. This edit changes the contract directly. Native severance, lineup reassignment, and club payroll side effects still need independent checks.
+
+In the disposable v0.8.0 career, coach 369 retained the move to Abyss Stalkers after a full restart. The editor then released 369 and player 13lue from that club. After saving, restarting TFM2, and loading the career, both appeared under Free agents. The Windows x64 build passed, alongside 56 automated tests covering the editor and configuration helper.

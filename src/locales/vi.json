@@ -1,4 +1,6 @@
 {
+  "release_contract": "Chấm dứt hợp đồng",
+  "release_pending_offers": "Xử lý các đề nghị đang chờ trước khi chấm dứt hợp đồng.",
   "staff_move_note": "Chuyển nhân viên và giữ vai trò cùng điều khoản hợp đồng hiện tại.",
   "staff_pending_offers": "Hãy xử lý các đề nghị đang chờ trước khi chuyển nhân viên.",
   "draft_toggle_favorite": "★ Thêm / bỏ",

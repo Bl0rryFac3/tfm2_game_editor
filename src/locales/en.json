@@ -1,4 +1,6 @@
 {
+  "release_contract": "End contract",
+  "release_pending_offers": "Resolve pending offers before ending this contract.",
   "staff_move_note": "Move this staff member with their current role and contract terms.",
   "staff_pending_offers": "Resolve pending staff offers before moving this staff member.",
   "draft_toggle_favorite": "★ Add / remove",

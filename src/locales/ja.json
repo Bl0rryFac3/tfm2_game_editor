@@ -1,4 +1,6 @@
 {
+  "release_contract": "契約解除",
+  "release_pending_offers": "契約を解除する前に保留中のオファーを処理してください。",
   "staff_move_note": "役職と契約条件を維持してスタッフを移籍させます。",
   "staff_pending_offers": "移籍する前に保留中のオファーを処理してください。",
   "draft_toggle_favorite": "★ 登録・解除",

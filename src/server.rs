@@ -45,6 +45,7 @@ struct Preview {
 
 enum Operation {
     Edits(Vec<Edit>),
+    Release { kind: RecordKind, id: RecordId, contract: Value },
     StaffMove { staff: RecordId, team: RecordId, contract: Value },
     Transfer { athlete: RecordId, team: RecordId, quote: TransferQuote },
 }
@@ -205,6 +206,16 @@ impl EditorState {
             Request::SalaryPreview { min, max } => self.preview_salaries(ctx, min, max, None),
             Request::ScopedSalaryPreview { min, max, scope } => self.preview_salaries(ctx, min, max, scope),
             Request::TransferPreview { athlete, team } => self.preview_transfer(ctx, athlete, team, None),
+            Request::ReleasePreview { kind, id } => {
+                self.preview = None;
+                let contract = roster_contract(ctx, kind, id)?;
+                let team = releasable_team(&contract)?;
+                let member = records::detail(ctx, kind, id)?.summary;
+                let club = records::detail(ctx, RecordKind::Team, team)?.summary;
+                let change = Change { name: member.name, label: "release_contract".into(),
+                    before: json!(club.name), after: json!("FreeAgent") };
+                Ok(self.store_preview(Operation::Release { kind, id, contract }, vec![change]))
+            }
             Request::StaffMovePreview { staff, team } => {
                 self.preview = None;
                 let member = records::detail(ctx, RecordKind::Staff, staff)?.summary;
@@ -322,7 +333,7 @@ impl EditorState {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let affected = match &operation {
             Operation::Edits(edits) => edits.iter().map(|edit| (edit.kind, edit.id)).collect::<BTreeSet<_>>().len(),
-            Operation::Transfer { .. } | Operation::StaffMove { .. } => 1,
+            Operation::Release { .. } | Operation::Transfer { .. } | Operation::StaffMove { .. } => 1,
         };
         let preview = Preview { token: self.next_token, changes, operation, affected };
         let response = preview.response(0);
@@ -424,6 +435,16 @@ impl EditorState {
                 self.index.clear();
                 Ok(Response::Applied { count: edits.len() })
             }
+            Operation::Release { kind, id, contract } => {
+                if roster_contract(ctx, kind, id)? != contract { return Err("stale_preview".into()); }
+                releasable_team(&contract)?;
+                let edit = Edit { kind, id, key: "contract".into(), before: contract,
+                    after: json!({"FreeAgent": {"requests": []}}) };
+                records::write_checked(ctx, &edit, "contract", &edit.before, &edit.after)?;
+                self.undo.clear();
+                self.index.clear();
+                Ok(Response::Applied { count: 1 })
+            }
             Operation::StaffMove { staff, team, contract } => {
                 records::detail(ctx, RecordKind::Team, team)?;
                 if staff_contract(ctx, staff)? != contract { return Err("stale_preview".into()); }
@@ -466,6 +487,23 @@ impl EditorState {
         self.index.clear();
         Ok(Response::Applied { count })
     }
+}
+
+fn roster_contract(ctx: &StableServerCtx<'_>, kind: RecordKind, id: RecordId) -> Result<Value, String> {
+    match kind {
+        RecordKind::Athlete => records::player_contract(ctx, id),
+        RecordKind::Staff => staff_contract(ctx, id),
+        RecordKind::Team => Err("field_unavailable".into()),
+    }
+}
+
+fn releasable_team(contract: &Value) -> Result<RecordId, String> {
+    let signed = contract.get("InContract").ok_or("unsupported_contract_shape")?;
+    for key in ["transfer_requests", "recruit_requests"] {
+        if !signed[key].as_array().is_some_and(Vec::is_empty) { return Err("release_pending_offers".into()); }
+    }
+    signed["team_id"].as_u64().and_then(|id| usize::try_from(id).ok())
+        .ok_or_else(|| "unsupported_contract_shape".into())
 }
 
 fn staff_contract(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Value, String> {
@@ -638,6 +676,15 @@ fn page_range(total: usize, requested: usize, page_size: usize) -> (usize, usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_requires_a_signed_contract_without_open_requests() {
+        let mut c = json!({"InContract":{"team_id":7,"transfer_requests":[],"recruit_requests":[]}});
+        assert_eq!(releasable_team(&c).unwrap(), 7);
+        c["InContract"]["recruit_requests"] = json!([1]);
+        assert!(releasable_team(&c).is_err());
+        assert!(releasable_team(&json!({"FreeAgent":{"requests":[]}})).is_err());
+    }
 
     #[test]
     fn staff_move_preserves_contract_terms_and_rejects_pending_offers() {

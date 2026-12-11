@@ -677,3 +677,24 @@ fn signing_policy_adjusts_only_the_signed_wage_for_a_matching_completed_transfer
     expected["contract"]["InContract"]["weekly_salary"] = json!(100.0);
     assert_eq!(fixture.athletes[&2], expected);
 }
+
+#[test]
+fn contract_release_rechecks_terms_and_changes_only_the_selected_contract() {
+    let mut fixture = Fixture::with_players();
+    let contract = &mut fixture.athletes.get_mut(&1).unwrap()["contract"];
+    contract["InContract"]["transfer_requests"] = json!([]);
+    contract["InContract"]["recruit_requests"] = json!([]);
+    let before = contract.clone();
+    let mut editor = EditorState::default();
+    let operation = || Operation::Release { kind: RecordKind::Athlete, id: 1, contract: before.clone() };
+    let stale = preview_token(editor.store_preview(operation(), vec![]), 0);
+    fixture.athletes.get_mut(&1).unwrap()["contract"]["InContract"]["weekly_salary"] = json!(4500);
+    fixture.with_context(|ctx| assert_eq!(editor.handle(ctx, Request::Apply { token: stale }).unwrap_err(), "stale_preview"));
+    assert_eq!(fixture.wage(1), &json!(4500));
+    fixture.athletes.get_mut(&1).unwrap()["contract"] = before.clone();
+    let mut expected = fixture.athletes.clone();
+    expected.get_mut(&1).unwrap()["contract"] = json!({"FreeAgent":{"requests":[]}});
+    let token = preview_token(editor.store_preview(operation(), vec![]), 0);
+    fixture.with_context(|ctx| assert!(matches!(editor.handle(ctx, Request::Apply { token }), Ok(Response::Applied { count: 1 }))));
+    assert_eq!(fixture.athletes, expected);
+}
