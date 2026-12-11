@@ -1,6 +1,6 @@
 # Game Editor v1.0
 
-Game Editor by **Bl0rryFac3** is an in-game scouting and career editor for single-player Teamfight Manager 2. This release targets **TFM2 v0.8.0 on Windows x64**.
+Game Editor by **Bl0rryFac3** is an in-game scouting and career editor for Teamfight Manager 2. This release targets **TFM2 v0.8.0 on Windows x64**.
 
 ## Install
 
