@@ -2432,18 +2432,6 @@ impl State {
                     if let Some(points) = field.value.as_i64() {
                         value = format!("{value} · {}", t(if trait_active(points) { "active" } else { "inactive" }));
                     }
-                } else if let Some(communication) = self.browse.detail.as_ref()
-                    .and_then(|detail| detail.communication.as_ref()) {
-                    if let Some(region_id) = crate::communication::region_for_key(&field.key) {
-                        let state = if communication.native_region == Some(region_id) {
-                            "communication_native"
-                        } else if communication.regions.iter().any(|region| region.id == region_id && region.learned) {
-                            "communication_language_learned"
-                        } else {
-                            "communication_language_available"
-                        };
-                        value = format!("{value} · {}", t(state));
-                    }
                 }
                 let proposal = self.staged_value(field)
                     .map(|value| display_field(locale, &field.key, &value));
@@ -2461,14 +2449,29 @@ impl State {
                 }
             }
         }
+        let selected_region = active.and_then(|field| {
+            let id = crate::communication::region_for_key(&field.key)?;
+            let communication = self.browse.detail.as_ref()?.communication.as_ref()?;
+            let region = communication.regions.iter().find(|region| region.id == id);
+            let state = if communication.native_region == Some(id) {
+                "communication_native"
+            } else if region.is_some_and(|region| region.learned) {
+                "communication_language_learned"
+            } else {
+                "communication_language_available"
+            };
+            Some((state, region.and_then(|region| region.pending_xp)))
+        });
+        visible(ctx, "communication_region_state", selected_region.is_some());
+        if let Some((state, _)) = selected_region {
+            text(ctx, "communication_region_state", t(state));
+        }
         if let Some(field) = active {
             let current_label = if field.section == Section::Languages { "communication_proficiency" }
                 else { "current" };
             text(ctx, "current", &format!("{} · {}", t(current_label),
                 short(&display_field(locale, &field.key, &field.value), 28)));
-            let pending_xp = crate::communication::region_for_key(&field.key)
-                .and_then(|id| self.browse.detail.as_ref()?.communication.as_ref()?.regions.iter()
-                    .find(|region| region.id == id)?.pending_xp);
+            let pending_xp = selected_region.and_then(|(_, xp)| xp);
             let proposal = match (field.section, field.min, field.max) {
                 (Section::Languages, _, _) => format!("{} · {}", t("communication_pending_xp"),
                     pending_xp.map_or_else(|| "—".into(), |xp| locale.format_integer(xp))),
@@ -3080,6 +3083,7 @@ tfm2_game_editor:empty {
     label(&mut source, "field_page", (432, 490, 120, 25), 14, muted, true);
     button(&mut source, "fields_next", (557, 490, 36, 25), false);
     label(&mut source, "trait_axis", (600, 484, 418, 32), 14, muted, false);
+    label(&mut source, "communication_region_state", (391, 485, 625, 29), 15, muted, false);
     label(&mut source, "current", (391, 518, 241, 24), 15, text_color, false);
     label(&mut source, "proposed", (642, 518, 376, 24), 15, muted, false);
     input(&mut source, "value", (391, 546, 210, 31));

@@ -7,6 +7,7 @@
 - **Choose team roster** in Players opens the team browser. Use Filters to narrow the region and select a team to show its roster. Switching teams clears the old roster's detail and selection.
 - The calendar hook marks the roster index stale. The next editor request handles cache invalidation. With signing limits off, calendar ticks skip the editor state lock and transfer-event processing.
 - **Economy → Save signing limits** stores an optional weekly minimum and maximum for completed signings and transfers. **Turn signing limits off** disables it. Save the career to keep the setting. Existing wages can be reviewed separately with the one-off salary preview.
+- Communication shows numeric values in the Current column and puts the selected region's availability or learned status beside its editor controls.
 
 ## Remaining support and verification
 
@@ -22,4 +23,4 @@
 
 The build passed 53 automated tests, including contract readback and idempotent wage adjustment for a matching completed transfer event. In Wine, the signing limit of 111,111 remained active after restarting the game and loading the disposable career. A free agent signed to Abyss Stalkers through Game Editor appeared at exactly 111,111 per week in Search. The disable control changed the status to Off. Restore size and Expand both worked in the same session.
 
-The new picker opened the 14-player Abyss Stalkers roster. A −5 preview affected only Albis and produced 12 bounded attribute changes. Apply updated the player, and the undo fixture restored the original values. The live scouting table hid Positions and moved the remaining columns left. With the editor closed, the calendar advanced to the next news stop. This smoke test establishes normal progression through that step and provides no enabled-versus-disabled timing measurement.
+The new picker opened the 14-player Abyss Stalkers roster. A −5 preview affected only Albis and produced 12 bounded attribute changes. Apply updated the player, and the undo fixture restored the original values. The live scouting table hid Positions and moved the remaining columns left. In Communication, Max selected added Europe at 100 for 13lue while China stayed at 100. Remove learned region cleared Europe again. These two changes were verified with in-session readback. With the editor closed, the calendar advanced to the next news stop. This smoke test establishes normal progression through that step and provides no enabled-versus-disabled timing measurement.
