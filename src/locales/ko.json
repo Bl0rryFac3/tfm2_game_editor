@@ -1,4 +1,8 @@
 {
+  "staff_move_note": "현재 역할과 계약 조건을 유지하여 직원을 이동합니다.",
+  "staff_pending_offers": "이동하기 전에 대기 중인 제안을 처리하세요.",
+  "draft_toggle_favorite": "★ 추가 / 삭제",
+  "draft_next_favorite": "다음 즐겨찾기",
   "activate_trait": "특성 발현",
   "active": "발현 중",
   "add_trait": "특성 추가",

@@ -153,6 +153,7 @@ pub enum Request {
     GetSigningPolicy,
     SetSigningPolicy(Option<crate::signing_policy::SigningPolicy>),
     TransferPreview { athlete: RecordId, team: RecordId },
+    StaffMovePreview { staff: RecordId, team: RecordId },
     PaidTransferPreview { athlete: RecordId, team: RecordId, fee: f64 },
     PreviewPage { token: u64, page: usize },
     Apply { token: u64 },

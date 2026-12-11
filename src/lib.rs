@@ -2,6 +2,7 @@ mod career_rules;
 mod client;
 mod communication;
 mod economy;
+mod draft_favorites;
 mod i18n;
 mod performance;
 mod protocol;

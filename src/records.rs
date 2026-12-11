@@ -1053,7 +1053,7 @@ pub fn write_edit(ctx: &mut StableServerCtx<'_>, edit: &Edit) -> Result<(), Stri
     write_checked(ctx, edit, &record.path, &before, &replacement)
 }
 
-fn write_checked(ctx: &mut StableServerCtx<'_>, edit: &Edit, path: &str, before: &Value, replacement: &Value)
+pub(crate) fn write_checked(ctx: &mut StableServerCtx<'_>, edit: &Edit, path: &str, before: &Value, replacement: &Value)
     -> Result<(), String>
 {
     let kind = game_kind(edit.kind);

@@ -1,4 +1,8 @@
 {
+  "staff_move_note": "Move this staff member with their current role and contract terms.",
+  "staff_pending_offers": "Resolve pending staff offers before moving this staff member.",
+  "draft_toggle_favorite": "★ Add / remove",
+  "draft_next_favorite": "Next favorite",
   "activate_trait": "Activate trait",
   "active": "Active",
   "add_trait": "Add trait",

@@ -79,6 +79,8 @@ enum Action {
     ToggleColumn(usize),
     ResetColumns,
     BrowseRosterTeams,
+    SidebarTeam(usize),
+    SidebarPage(bool),
     ResetScope,
     UseRosterFilter,
     ChangeTransferSource,
@@ -327,7 +329,9 @@ struct State {
     filter_draft: Option<BrowseFilters>,
     transfer_source: Option<RecordSummary>,
     transfer_destination: Option<RecordSummary>,
-    roster_filter: Option<RecordSummary>,
+    roster_filter: Option<(RecordId, String)>,
+    sidebar_teams: Vec<(RecordId, String)>,
+    sidebar_page: usize,
     batch_scope: ScopeChoice,
     wage_scope: ScopeChoice,
     signing_policy: Option<crate::signing_policy::SigningPolicy>,
@@ -371,6 +375,8 @@ impl Default for State {
             transfer_source: None,
             transfer_destination: None,
             roster_filter: None,
+            sidebar_teams: Vec::new(),
+            sidebar_page: 0,
             batch_scope: ScopeChoice::Current,
             wage_scope: ScopeChoice::Career,
             signing_policy: None,
@@ -393,11 +399,13 @@ pub struct EditorClient {
     actions: Arc<Mutex<Vec<Action>>>,
     launcher_clicked: Arc<AtomicBool>,
     new_game_rules: crate::career_rules::NewGameRules,
+    draft_favorites: crate::draft_favorites::DraftFavorites,
 }
 
 impl StableExtension for EditorClient {
     fn post_update(&self, ctx: &mut StableClient<'_>, dt_micros: u64) {
         self.new_game_rules.update(ctx);
+        self.draft_favorites.update(ctx, dt_micros);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
@@ -655,6 +663,8 @@ impl EditorClient {
             ("clear_signing_policy".into(), Action::ClearSigningPolicy),
             ("adjust_all".into(), Action::AdjustAll),
             ("reset_columns".into(), Action::ResetColumns),
+            ("team_prev".into(), Action::SidebarPage(false)),
+            ("team_next".into(), Action::SidebarPage(true)),
             ("browse_roster_teams".into(), Action::BrowseRosterTeams),
             ("set_all".into(), Action::SetAll),
             ("reset_scope".into(), Action::ResetScope),
@@ -707,6 +717,7 @@ impl EditorClient {
         }));
         handlers.extend((0..state.page_size).flat_map(|i| {
             [
+                (format!("sidebar_team_{i}"), Action::SidebarTeam(i)),
                 (format!("record_{i}"), Action::Record(i)),
                 (format!("select_{i}"), Action::Select(i)),
                 (format!("comparison_record_{i}"), Action::Record(i)),
@@ -1635,7 +1646,7 @@ impl State {
             }
             Action::Transfer => {
                 if let Some(detail) = self.browse.detail.as_ref()
-                    .filter(|detail| detail.summary.kind == RecordKind::Athlete)
+                    .filter(|detail| detail.summary.kind == RecordKind::Athlete || (detail.summary.kind == RecordKind::Staff && detail.summary.team_id.is_some()))
                 {
                     self.transfer_source = Some(detail.summary.clone());
                     self.transfer_destination = None;
@@ -1647,6 +1658,17 @@ impl State {
                 self.transfer_source = None;
                 self.transfer_destination = None;
                 self.switch_browser(ctx, Area::Transfers, RecordKind::Athlete);
+            }
+            Action::SidebarPage(next) if self.area == Area::Players => {
+                let pages = self.sidebar_teams.len().div_ceil(self.page_size - 1);
+                self.sidebar_page = adjacent(self.sidebar_page, pages.max(1), next);
+                self.dirty = true;
+            }
+            Action::SidebarTeam(row) if self.area == Area::Players => {
+                let index = self.sidebar_page * (self.page_size - 1) + row;
+                if let Some((id, name)) = self.sidebar_teams.get(index).cloned() {
+                    self.show_roster(ctx, id, name);
+                }
             }
             Action::BrowseRosterTeams if self.area == Area::Players => {
                 self.route(ctx, Area::Teams);
@@ -1706,14 +1728,23 @@ impl State {
     }
 
     fn open_roster(&mut self, ctx: &mut StableClient<'_>, team: RecordSummary) {
+        self.sidebar_teams = ctx.team_ids().into_iter()
+            .filter_map(|id| Some((id, ctx.team_name(id)?))).collect();
+        self.sidebar_teams.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
+        self.sidebar_page = self.sidebar_teams.iter().position(|(id, _)| *id == team.id)
+            .unwrap_or(0) / (self.page_size - 1);
+        self.show_roster(ctx, team.id, team.name);
+    }
+
+    fn show_roster(&mut self, ctx: &mut StableClient<'_>, id: RecordId, name: String) {
         self.roster_picker = false;
-        self.roster_filter = Some(team.clone());
+        self.roster_filter = Some((id, name));
         self.browser_cache.insert((self.area, self.kind), std::mem::take(&mut self.browse));
         let key = (Area::Players, RecordKind::Athlete);
         self.browse = self.browser_cache.remove(&key).unwrap_or_default();
         self.area = key.0;
         self.kind = key.1;
-        self.browse.filters = BrowseFilters { team: Some(team.id), ..BrowseFilters::default() };
+        self.browse.filters = BrowseFilters { team: Some(id), ..BrowseFilters::default() };
         self.browse.query.clear();
         self.browse.detail = None;
         self.browse.active_field = None;
@@ -1742,7 +1773,7 @@ impl State {
     }
 
     fn roster_id(&self) -> Option<RecordId> {
-        let team = self.roster_filter.as_ref().map(|record| record.id);
+        let team = self.roster_filter.as_ref().map(|(id, _)| *id);
         if self.area == Area::Economy {
             return team.or_else(|| self.browser_cache.get(&(Area::Teams, RecordKind::Team))?
                 .detail.as_ref().map(|detail| detail.summary.id));
@@ -1825,6 +1856,11 @@ impl State {
         let (Some(source), Some(destination)) =
             (&self.transfer_source, &self.transfer_destination)
         else { return };
+        if source.kind == RecordKind::Staff {
+            let request = Request::StaffMovePreview { staff: source.id, team: destination.id };
+            self.request(ctx, PendingKind::Preview(PreviewKind::Transfer), request);
+            return;
+        }
         let raw = get_input(ctx, "transfer_fee");
         let fee = if raw.trim().is_empty() {
             0.0
@@ -2080,8 +2116,8 @@ impl State {
         let filters = &self.browse.filters;
         let mut tags = Vec::new();
         if let Some(team) = filters.team {
-            let display = self.roster_filter.as_ref().filter(|record| record.id == team)
-                .map_or_else(|| format!("#{team}"), |record| record.name.clone());
+            let display = self.roster_filter.as_ref().filter(|(id, _)| *id == team)
+                .map_or_else(|| format!("#{team}"), |(_, name)| name.clone());
             tags.push(display);
         }
         if let Some(region) = filters.region {
@@ -2125,7 +2161,21 @@ impl State {
         } else {
             self.browse.detail.as_ref().map(|detail| &detail.summary)
         };
+        let combined = shown && self.area == Area::Players && filters.team.is_some() && !self.sidebar_teams.is_empty();
+        let team_rows = self.page_size - 1;
+        for (key, caption) in [("team_prev", "‹"), ("team_next", "›")] {
+            visible(ctx, key, combined && self.sidebar_teams.len() > team_rows);
+            btn_text(ctx, key, caption);
+        }
         for row in 0..self.page_size {
+            let team_node = format!("sidebar_team_{row}");
+            let team = self.sidebar_teams.get(self.sidebar_page * team_rows + row)
+                .filter(|_| combined && row < team_rows);
+            visible(ctx, &team_node, team.is_some());
+            if let Some((id, name)) = team {
+                btn_text(ctx, &team_node, &short(name, 17));
+                highlight(ctx, &team_node, filters.team == Some(*id));
+            }
             let record_path = format!("record_{row}");
             let select_path = format!("select_{row}");
             let record = self.browse.records.get(row).filter(|_| shown && !self.comparison_visible());
@@ -2146,7 +2196,14 @@ impl State {
                     || format!("{mark}{}", short(&record.name, 28)),
                     |metric| format!("{mark}{} · {}", short(&record.name, 20), short(&metric, 16)),
                 );
-                btn_text(ctx, &record_path, &caption);
+                let (bounds, label_width) = if combined {
+                    ("x: 182px; width: 122px;", "width: 110px;")
+                } else {
+                    ("x: 39px; width: 265px;", "width: 253px;")
+                };
+                ctx.ui_set_properties(&path(&record_path), bounds);
+                ctx.ui_set_properties(&path(&format!("{record_path}.caption")), label_width);
+                btn_text(ctx, &record_path, if combined { &record.name } else { &caption });
                 highlight(ctx, &record_path, !mark.is_empty());
                 btn_text(ctx, &select_path, if self.browse.selection.contains(&record.id) { "✓" } else { "+" });
             }
@@ -2349,7 +2406,7 @@ impl State {
         visible(ctx, "next_field_choice", choice);
         btn_text(ctx, "next_field_choice", t("field_choice_next"));
         visible(ctx, "bulk", bulk && !matches!(section, Section::Traits | Section::Languages));
-        visible(ctx, "transfer", has_detail && allow_actions && !mastery && self.kind == RecordKind::Athlete);
+        visible(ctx, "transfer", has_detail && allow_actions && !mastery && (self.kind == RecordKind::Athlete || (self.kind == RecordKind::Staff && self.browse.detail.as_ref().is_some_and(|detail| detail.summary.team_id.is_some()))));
         visible(ctx, "use_roster", has_detail && allow_actions && self.kind == RecordKind::Team);
         visible(ctx, "trait_axis", has_detail && section == Section::Traits && fields > 0);
         visible(ctx, "empty_fields", has_detail && fields == 0);
@@ -2493,16 +2550,17 @@ impl State {
             visible(ctx, name, shown);
         }
         visible(ctx, "change_source", shown && self.transfer_source.is_some());
-        let fee_shown = shown && self.transfer_source.as_ref().is_some_and(|record| !record.free_agent);
+        let staff_move = self.transfer_source.as_ref().is_some_and(|record| record.kind == RecordKind::Staff);
+        let fee_shown = shown && !staff_move && self.transfer_source.as_ref().is_some_and(|record| !record.free_agent);
         visible(ctx, "fee_label", fee_shown);
         visible(ctx, "transfer_fee", fee_shown);
         visible(ctx, "transfer_note", shown && self.transfer_source.is_some());
         let source = self.transfer_source.as_ref().map_or("—", |record| record.name.as_str());
         let target = self.transfer_destination.as_ref().map_or("—", |record| record.name.as_str());
-        text(ctx, "transfer_source", &format!("{} · {}", t("source_player"), source));
+        text(ctx, "transfer_source", &format!("{} · {}", t(if staff_move { "staff" } else { "source_player" }), source));
         text(ctx, "transfer_destination", &format!("{} · {}", t("destination_team"), target));
         text(ctx, "fee_label", t("field.contract.transfer_fee"));
-        text(ctx, "transfer_note", t(if fee_shown { "transfer_fee_note" } else { "transfer_fair_salary" }));
+        text(ctx, "transfer_note", t(if staff_move { "staff_move_note" } else if fee_shown { "transfer_fee_note" } else { "transfer_fair_salary" }));
     }
 
     fn draw_economy(&self, ctx: &mut StableClient<'_>, shown: bool) {
@@ -2964,9 +3022,13 @@ tfm2_game_editor:empty {
     button(&mut source, "sort", (165, 194, 177, 29), false);
     for row in 0..page_size {
         let y = 233 + row * 24;
+        button(&mut source, &format!("sidebar_team_{row}"), (39, y, 138, 23), false);
         button(&mut source, &format!("record_{row}"), (39, y, 265, 23), false);
         button(&mut source, &format!("select_{row}"), (310, y, 32, 23), false);
     }
+    let team_nav_y = 233 + (page_size - 1) * 24;
+    button(&mut source, "team_prev", (39, team_nav_y, 63, 23), false);
+    button(&mut source, "team_next", (112, team_nav_y, 63, 23), false);
     button(&mut source, "prev", (39, 541 + vertical, 36, 30), false);
     label(&mut source, "list_page", (80, 541 + vertical, 221, 30), 15, muted, true);
     button(&mut source, "next", (306, 541 + vertical, 36, 30), false);

@@ -1,4 +1,8 @@
 {
+  "staff_move_note": "Chuyển nhân viên và giữ vai trò cùng điều khoản hợp đồng hiện tại.",
+  "staff_pending_offers": "Hãy xử lý các đề nghị đang chờ trước khi chuyển nhân viên.",
+  "draft_toggle_favorite": "★ Thêm / bỏ",
+  "draft_next_favorite": "Mục kế tiếp",
   "activate_trait": "Kích hoạt đặc điểm",
   "active": "Đang kích hoạt",
   "add_trait": "Thêm đặc điểm",

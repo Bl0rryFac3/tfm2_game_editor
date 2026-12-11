@@ -45,6 +45,7 @@ struct Preview {
 
 enum Operation {
     Edits(Vec<Edit>),
+    StaffMove { staff: RecordId, team: RecordId, contract: Value },
     Transfer { athlete: RecordId, team: RecordId, quote: TransferQuote },
 }
 
@@ -204,6 +205,17 @@ impl EditorState {
             Request::SalaryPreview { min, max } => self.preview_salaries(ctx, min, max, None),
             Request::ScopedSalaryPreview { min, max, scope } => self.preview_salaries(ctx, min, max, scope),
             Request::TransferPreview { athlete, team } => self.preview_transfer(ctx, athlete, team, None),
+            Request::StaffMovePreview { staff, team } => {
+                self.preview = None;
+                let member = records::detail(ctx, RecordKind::Staff, staff)?.summary;
+                let destination = records::detail(ctx, RecordKind::Team, team)?.summary;
+                let contract = staff_contract(ctx, staff)?;
+                let (previous, _) = moved_staff_contract(&contract, team)?;
+                let source = records::detail(ctx, RecordKind::Team, previous)?.summary;
+                let change = Change { name: member.name, label: "transfer".into(),
+                    before: json!(source.name), after: json!(destination.name) };
+                Ok(self.store_preview(Operation::StaffMove { staff, team, contract }, vec![change]))
+            }
             Request::PaidTransferPreview { athlete, team, fee } => self.preview_transfer(ctx, athlete, team, Some(fee)),
             Request::PreviewPage { token, page } => {
                 let preview = self.preview.as_ref().filter(|preview| preview.token == token)
@@ -310,7 +322,7 @@ impl EditorState {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let affected = match &operation {
             Operation::Edits(edits) => edits.iter().map(|edit| (edit.kind, edit.id)).collect::<BTreeSet<_>>().len(),
-            Operation::Transfer { .. } => 1,
+            Operation::Transfer { .. } | Operation::StaffMove { .. } => 1,
         };
         let preview = Preview { token: self.next_token, changes, operation, affected };
         let response = preview.response(0);
@@ -412,6 +424,16 @@ impl EditorState {
                 self.index.clear();
                 Ok(Response::Applied { count: edits.len() })
             }
+            Operation::StaffMove { staff, team, contract } => {
+                records::detail(ctx, RecordKind::Team, team)?;
+                if staff_contract(ctx, staff)? != contract { return Err("stale_preview".into()); }
+                let (_, after) = moved_staff_contract(&contract, team)?;
+                let edit = Edit { kind: RecordKind::Staff, id: staff, key: "contract".into(), before: contract, after };
+                records::write_checked(ctx, &edit, "contract", &edit.before, &edit.after)?;
+                self.undo.clear();
+                self.index.clear();
+                Ok(Response::Applied { count: 1 })
+            }
             Operation::Transfer { athlete, team, quote } => {
                 if !quote.matches_contract(&records::player_contract(ctx, athlete)?) {
                     return Err("stale_preview".into());
@@ -444,6 +466,24 @@ impl EditorState {
         self.index.clear();
         Ok(Response::Applied { count })
     }
+}
+
+fn staff_contract(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Value, String> {
+    let raw = ctx.record_get_json(RecordKindV1::Staff, id, "contract").ok_or("field_unavailable")?;
+    serde_json::from_str(&raw).map_err(|_| "unsupported_contract_shape".into())
+}
+
+fn moved_staff_contract(contract: &Value, destination: RecordId) -> Result<(RecordId, Value), String> {
+    let signed = contract.get("InContract").ok_or("unsupported_contract_shape")?;
+    let previous = signed["team_id"].as_u64().and_then(|id| usize::try_from(id).ok())
+        .ok_or("unsupported_contract_shape")?;
+    if previous == destination { return Err("transfer_rejected".into()); }
+    for key in ["transfer_requests", "recruit_requests"] {
+        if !signed[key].as_array().is_some_and(Vec::is_empty) { return Err("staff_pending_offers".into()); }
+    }
+    let mut updated = contract.clone();
+    updated["InContract"]["team_id"] = json!(destination);
+    Ok((previous, updated))
 }
 
 fn owner_only_field(key: &str) -> bool {
@@ -598,6 +638,24 @@ fn page_range(total: usize, requested: usize, page_size: usize) -> (usize, usize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staff_move_preserves_contract_terms_and_rejects_pending_offers() {
+        let signed = json!({"InContract": {"team_id": 5, "salary": 4500, "end": "2028-01-01",
+            "transfer_requests": [], "recruit_requests": [], "bonuses": {"win": 70}}});
+        let (source, mut result) = moved_staff_contract(&signed, 9).unwrap();
+        assert_eq!(source, 5);
+        assert_eq!(result["InContract"]["team_id"], 9);
+        result["InContract"]["team_id"] = json!(5);
+        assert_eq!(result, signed);
+        assert!(moved_staff_contract(&signed, 5).is_err());
+        for key in ["transfer_requests", "recruit_requests"] {
+            let mut pending = signed.clone();
+            pending["InContract"][key] = json!([{"offer": 1}]);
+            assert!(moved_staff_contract(&pending, 9).is_err());
+        }
+        assert!(moved_staff_contract(&json!({"FreeAgent": {"requests": []}}), 9).is_err());
+    }
 
     #[test]
     fn salary_floor_and_ceiling_are_independent() {
