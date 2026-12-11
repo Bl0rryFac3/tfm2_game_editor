@@ -8,6 +8,7 @@ mod protocol;
 mod records;
 mod roster_browse;
 mod server;
+mod signing_policy;
 
 use mod_api_stable::{LogLevel, StableHost, StableMod};
 

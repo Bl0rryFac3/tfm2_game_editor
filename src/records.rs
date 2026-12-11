@@ -193,8 +193,12 @@ pub fn player_contract(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Value,
 }
 
 pub fn signed_wage(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Option<Field>, String> {
+    signed_wage_and_team(ctx, id).map(|entry| entry.map(|(_, field)| field))
+}
+
+pub(crate) fn signed_wage_and_team(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Option<(RecordId, Field)>, String> {
     let contract = player_contract(ctx, id)?;
-    if signed_contract(&contract).is_none() {
+    let Some(team) = signed_contract(&contract).and_then(team_id) else {
         if contract
             .get("FreeAgent")
             .and_then(|entry| entry.get("requests"))
@@ -203,7 +207,7 @@ pub fn signed_wage(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Option<Fie
             return Ok(None);
         }
         return Err("unsupported_contract_shape".into());
-    }
+    };
     let mut fields = Vec::new();
     push_field(
         &mut fields,
@@ -215,7 +219,7 @@ pub fn signed_wage(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Option<Fie
     );
     fields
         .pop()
-        .map(|entry| Some(entry.field))
+        .map(|entry| Some((team, entry.field)))
         .ok_or_else(|| "field_unavailable".to_owned())
 }
 

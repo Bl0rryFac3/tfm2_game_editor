@@ -14,6 +14,7 @@ use crate::protocol::{
 use crate::economy::{SalaryBounds, TransferQuote};
 use crate::records;
 use crate::roster_browse::RosterIndex;
+use crate::signing_policy::{self, SigningPolicy};
 
 const MAX_EDITS: usize = 40_000;
 const INDEX_MAX_AGE: Duration = Duration::from_secs(15);
@@ -22,11 +23,14 @@ const INDEX_MAX_AGE: Duration = Duration::from_secs(15);
 pub struct EditorServer {
     state: Mutex<EditorState>,
     roster_index_stale: AtomicBool,
+    signing_policy_active: AtomicBool,
 }
 
 #[derive(Default)]
 struct EditorState {
     next_token: u64,
+    signing_policy: Option<SigningPolicy>,
+    event_cursor: u64,
     preview: Option<Preview>,
     undo: Vec<Edit>,
     index: BTreeMap<RecordKind, RosterIndex>,
@@ -45,16 +49,29 @@ enum Operation {
 }
 
 impl StableServerExtension for EditorServer {
-    fn on_server_start(&self, _ctx: &mut StableServerCtx<'_>) {
+    fn on_server_start(&self, ctx: &mut StableServerCtx<'_>) {
         if let Ok(mut state) = self.state.lock() {
             state.preview = None;
             state.undo.clear();
             state.index.clear();
+            state.signing_policy = signing_policy::load(ctx);
+            state.event_cursor = if state.signing_policy.is_some() {
+                ctx.management_events_after(0).last().map_or(0, |event| event.seq)
+            } else {
+                0
+            };
+            self.signing_policy_active.store(state.signing_policy.is_some(), Ordering::Release);
         }
     }
 
-    fn after_management_tick(&self, _ctx: &mut StableServerCtx<'_>) {
+    fn after_management_tick(&self, ctx: &mut StableServerCtx<'_>) {
         self.roster_index_stale.store(true, Ordering::Release);
+        if !self.signing_policy_active.load(Ordering::Acquire) {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state.apply_signing_policy(ctx);
+        }
     }
 
     fn handle_command(
@@ -77,7 +94,9 @@ impl StableServerExtension for EditorServer {
                 if self.roster_index_stale.swap(false, Ordering::AcqRel) {
                     state.index.clear();
                 }
-                state.handle_owned(ctx, request, owner)
+                let response = state.handle_owned(ctx, request, owner);
+                self.signing_policy_active.store(state.signing_policy.is_some(), Ordering::Release);
+                response
             });
         let response = result.unwrap_or_else(Response::Error);
         if let Ok(bytes) = serde_json::to_vec(&response) {
@@ -193,6 +212,29 @@ impl EditorState {
             }
             Request::Apply { token } => self.apply(ctx, token, owner),
             Request::Undo => self.undo(ctx, owner),
+            Request::GetSigningPolicy => Ok(Response::SigningPolicy(self.signing_policy)),
+            Request::SetSigningPolicy(policy) => {
+                signing_policy::save(ctx, policy)?;
+                // A setting change applies only to events emitted after this command.
+                if policy.is_some() {
+                    self.event_cursor = ctx.management_events_after(self.event_cursor)
+                        .last().map_or(self.event_cursor, |event| event.seq);
+                }
+                self.signing_policy = policy;
+                Ok(Response::SigningPolicy(policy))
+            }
+        }
+    }
+
+    fn apply_signing_policy(&mut self, ctx: &mut StableServerCtx<'_>) {
+        let Some(policy) = self.signing_policy else { return; };
+        for event in ctx.management_events_after(self.event_cursor) {
+            self.event_cursor = event.seq;
+            if let Some(edit) = policy.edit_for_event(ctx, &event) {
+                if let Err(error) = apply_edits(ctx, &[edit]) {
+                    eprintln!("[Game Editor] Post-transfer wage adjustment failed: {error}");
+                }
+            }
         }
     }
 
@@ -376,6 +418,12 @@ impl EditorState {
                 }
                 if !ctx.force_transfer(athlete, team, quote.fee()) {
                     return Err("transfer_rejected".into());
+                }
+                // The host can commit an editor transfer before exposing its event.
+                if let Some(edit) = self.signing_policy.and_then(|policy| policy.edit_for_transfer(ctx, athlete, team)) {
+                    if let Err(error) = apply_edits(ctx, &[edit]) {
+                        eprintln!("[Game Editor] Post-transfer wage adjustment failed: {error}");
+                    }
                 }
                 self.undo.clear();
                 self.index.clear();

@@ -74,6 +74,8 @@ enum Action {
     MaxAll,
     SetAll,
     AdjustAll,
+    SaveSigningPolicy,
+    ClearSigningPolicy,
     ToggleColumn(usize),
     ResetColumns,
     BrowseRosterTeams,
@@ -266,6 +268,7 @@ impl Draft {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingKind {
+    SigningPolicy { update: bool },
     List,
     Detail(RecordKind, RecordId, Option<usize>),
     Preview(PreviewKind),
@@ -327,6 +330,7 @@ struct State {
     roster_filter: Option<RecordSummary>,
     batch_scope: ScopeChoice,
     wage_scope: ScopeChoice,
+    signing_policy: Option<crate::signing_policy::SigningPolicy>,
     performance: Option<PresetStatus>,
     performance_review: bool,
     active_champions: BTreeSet<String>,
@@ -369,6 +373,7 @@ impl Default for State {
             roster_filter: None,
             batch_scope: ScopeChoice::Current,
             wage_scope: ScopeChoice::Career,
+            signing_policy: None,
             performance: None,
             performance_review: false,
             active_champions: BTreeSet::new(),
@@ -646,6 +651,8 @@ impl EditorClient {
             ("scope".into(), Action::Scope),
             ("economy_scope".into(), Action::Scope),
             ("max_all".into(), Action::MaxAll),
+            ("save_signing_policy".into(), Action::SaveSigningPolicy),
+            ("clear_signing_policy".into(), Action::ClearSigningPolicy),
             ("adjust_all".into(), Action::AdjustAll),
             ("reset_columns".into(), Action::ResetColumns),
             ("browse_roster_teams".into(), Action::BrowseRosterTeams),
@@ -955,6 +962,9 @@ impl State {
             Area::Economy | Area::Performance => self.kind,
         };
         self.switch_browser(ctx, area, kind);
+        if area == Area::Economy && self.pending.is_none() {
+            self.request(ctx, PendingKind::SigningPolicy { update: false }, Request::GetSigningPolicy);
+        }
         if area == Area::Performance {
             self.performance_review = false;
             self.refresh_preset();
@@ -1178,6 +1188,13 @@ impl State {
                     }
                 }
                 self.applied_status(count);
+            }
+            Response::SigningPolicy(policy) if matches!(inflight, PendingKind::SigningPolicy { .. }) => {
+                self.pending = None;
+                self.signing_policy = policy;
+                self.status(if inflight == (PendingKind::SigningPolicy { update: true }) {
+                    "signing_policy_saved"
+                } else { "ready" });
             }
             Response::Error(message) => {
                 self.pending = None;
@@ -1673,6 +1690,16 @@ impl State {
                     self.status("ready");
                 }
             }
+            Action::SaveSigningPolicy if self.area == Area::Economy => {
+                if let Some((min, max)) = self.read_wage_bounds(ctx) {
+                    let policy = crate::signing_policy::SigningPolicy { min, max };
+                    self.request(ctx, PendingKind::SigningPolicy { update: true },
+                        Request::SetSigningPolicy(Some(policy)));
+                }
+            }
+            Action::ClearSigningPolicy if self.area == Area::Economy => {
+                self.request(ctx, PendingKind::SigningPolicy { update: true }, Request::SetSigningPolicy(None));
+            }
             Action::Undo => self.request(ctx, PendingKind::Undo, Request::Undo),
             _ => {}
         }
@@ -1871,7 +1898,7 @@ impl State {
         self.fill_active(ctx);
     }
 
-    fn preview_wages(&mut self, ctx: &mut StableClient<'_>) {
+    fn read_wage_bounds(&mut self, ctx: &StableClient<'_>) -> Option<(Option<i64>, Option<i64>)> {
         let bounds = [get_input(ctx, "minimum"), get_input(ctx, "maximum")];
         let parse = |text: &str| -> Result<Option<i64>, ()> {
             if text.trim().is_empty() {
@@ -1886,12 +1913,17 @@ impl State {
         };
         let (Ok(min), Ok(max)) = (parse(&bounds[0]), parse(&bounds[1])) else {
             self.status("invalid_value");
-            return;
+            return None;
         };
         if (min.is_none() && max.is_none()) || min.zip(max).is_some_and(|(min, max)| min > max) {
             self.status("invalid_value");
-            return;
+            return None;
         }
+        Some((min, max))
+    }
+
+    fn preview_wages(&mut self, ctx: &mut StableClient<'_>) {
+        let Some((min, max)) = self.read_wage_bounds(ctx) else { return; };
         let scope = self.scope(self.wage_scope, true);
         if self.wage_scope != ScopeChoice::Career && scope.is_none() {
             self.status("no_batch_scope");
@@ -2483,6 +2515,20 @@ impl State {
         text(ctx, "max_label", t("maximum"));
         text(ctx, "wage_intro", t("salary_intro"));
         text(ctx, "wage_limit", t("negotiation_limits_unavailable"));
+        visible(ctx, "signing_policy_status", shown);
+        visible(ctx, "signing_policy_help", shown);
+        visible(ctx, "save_signing_policy", shown && self.pending.is_none());
+        visible(ctx, "clear_signing_policy", shown && self.signing_policy.is_some() && self.pending.is_none());
+        btn_text(ctx, "save_signing_policy", t("save_signing_policy"));
+        btn_text(ctx, "clear_signing_policy", t("clear_signing_policy"));
+        text(ctx, "signing_policy_help", t("signing_policy_help"));
+        let limit = |value: Option<i64>| value.map_or_else(|| "—".into(), |value| self.locale.format_integer(value));
+        let caption = match self.signing_policy {
+            Some(policy) => format!("{}  ·  {} {}  /  {} {}", t("signing_policy"),
+                t("minimum"), limit(policy.min), t("maximum"), limit(policy.max)),
+            None => format!("{}  ·  {}", t("signing_policy"), t("disabled")),
+        };
+        text(ctx, "signing_policy_status", &caption);
     }
 
     fn draw_performance(&self, ctx: &mut StableClient<'_>, shown: bool) {
@@ -3065,6 +3111,11 @@ tfm2_game_editor:empty {
     label(&mut source, "max_label", (710, 373, 300, 28), 17, text_color, false);
     input(&mut source, "minimum", (391, 405, 298, 36));
     input(&mut source, "maximum", (710, 405, 298, 36));
+
+    label(&mut source, "signing_policy_status", (391, 454, 625 + extra, 27), 17, text_color, false);
+    label(&mut source, "signing_policy_help", (391, 482, 625 + extra, 54), 15, muted, false);
+    button(&mut source, "save_signing_policy", (391, 543, 285, 34), false);
+    button(&mut source, "clear_signing_policy", (686, 543, 242, 34), false);
 
     label(&mut source, "perf_state", (391, 208, 616, 34), 21, text_color, false);
     label(&mut source, "perf_note", (391, 250, 616, 65), 16, muted, false);

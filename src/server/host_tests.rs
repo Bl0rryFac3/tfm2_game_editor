@@ -652,3 +652,28 @@ fn signed_attribute_adjustment_uses_each_players_value_and_preserves_scope() {
         assert_eq!(fixture.athletes, original);
     }
 }
+
+#[test]
+fn signing_policy_adjusts_only_the_signed_wage_for_a_matching_completed_transfer() {
+    use mod_api_stable::{ManagementEventKindV1, StableManagementEvent};
+
+    let mut fixture = Fixture::with_players();
+    let original = fixture.athletes.clone();
+    let policy = SigningPolicy { min: Some(20), max: Some(100) };
+    fixture.with_context(|ctx| {
+        let mut event = StableManagementEvent {
+            seq: 1,
+            kind: Some(ManagementEventKindV1::TransferCompleted),
+            payload_json: json!({"athlete_id": 2, "from_team_id": null, "to_team_id": 8}).to_string(),
+        };
+        assert!(policy.edit_for_event(ctx, &event).is_none());
+        event.payload_json = json!({"athlete_id": 2, "from_team_id": null, "to_team_id": 7}).to_string();
+        let edit = policy.edit_for_event(ctx, &event).expect("matching transfer");
+        apply_edits(ctx, &[edit]).unwrap();
+        assert!(policy.edit_for_event(ctx, &event).is_none());
+    });
+    assert_eq!(fixture.athletes[&1], original[&1]);
+    let mut expected = original[&2].clone();
+    expected["contract"]["InContract"]["weekly_salary"] = json!(100.0);
+    assert_eq!(fixture.athletes[&2], expected);
+}

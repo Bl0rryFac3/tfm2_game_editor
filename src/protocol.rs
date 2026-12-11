@@ -150,6 +150,8 @@ pub enum Request {
     MasteryPreview { scope: EditScope, keys: Vec<String>, action: SectionBatchAction },
     SalaryPreview { min: Option<i64>, max: Option<i64> },
     ScopedSalaryPreview { min: Option<i64>, max: Option<i64>, scope: Option<EditScope> },
+    GetSigningPolicy,
+    SetSigningPolicy(Option<crate::signing_policy::SigningPolicy>),
     TransferPreview { athlete: RecordId, team: RecordId },
     PaidTransferPreview { athlete: RecordId, team: RecordId, fee: f64 },
     PreviewPage { token: u64, page: usize },
@@ -179,6 +181,7 @@ pub enum Response {
     Detail(RecordDetail),
     Preview { token: u64, page: usize, pages: usize, total: usize, affected: usize, changes: Vec<Change> },
     Applied { count: usize },
+    SigningPolicy(Option<crate::signing_policy::SigningPolicy>),
     Error(String),
 }
 
