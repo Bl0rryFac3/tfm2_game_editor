@@ -31,3 +31,9 @@ The new picker opened the 14-player Abyss Stalkers roster. A −5 preview affect
 - In Staff, select a contracted staff member and use Transfer to review a change of club. The edit preserves contract terms and rejects a stale contract, a same-club move, and unresolved offers. Career save/reload, staff assignments, and payroll still need live verification.
 - The draft favorites implementation saves champion-search terms and cycles through them in the native ban/pick search field. Registering the controls and updating the filtered results still need a live draft test.
 - Native Hide Results hides the scores of unwatched matches. TFM2 presents entrance and ban/pick showcase as a combined setting.
+
+### Disposable career checks on TFM2 v0.8.0
+
+The combined sidebar showed 15 players for Abyss Stalkers. Clicking Adamant Ronin directly in the same sidebar replaced the player list with its 11 players and highlighted that club.
+
+The staff transfer review showed one affected record for 369, from Avalanche Giants to Abyss Stalkers. After Apply and Refresh, the staff list and detail header both showed Abyss Stalkers. The role still read HeadCoach. This check covers the current session. Save/reload and both clubs' payroll and coaching assignments still require verification.
