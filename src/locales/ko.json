@@ -1,4 +1,9 @@
 {
+  "limit_offer_wage": "제안 연봉에 주급 한도 적용",
+  "set_offer_limits_first": "먼저 재정에서 주급 한도를 저장하세요.",
+  "accept_offer": "대기 중인 제안 수락",
+  "clear_cooldown": "협상 대기시간 해제",
+  "no_matching_offer": "이 선수에게 해당하는 구단 제안이 없습니다.",
   "release_contract": "계약 해지",
   "release_pending_offers": "계약 해지 전에 대기 중인 제안을 처리하세요.",
   "staff_move_note": "현재 역할과 계약 조건을 유지하여 직원을 이동합니다.",

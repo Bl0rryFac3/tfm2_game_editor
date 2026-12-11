@@ -121,6 +121,9 @@ pub enum SectionBatchAction {
     Adjust(i64),
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OfferAction { Accept, ClearCooldown, LimitWage }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Edit {
     pub kind: RecordKind,
@@ -153,6 +156,7 @@ pub enum Request {
     GetSigningPolicy,
     SetSigningPolicy(Option<crate::signing_policy::SigningPolicy>),
     TransferPreview { athlete: RecordId, team: RecordId },
+    OfferPreview { athlete: RecordId, action: OfferAction },
     ReleasePreview { kind: RecordKind, id: RecordId },
     StaffMovePreview { staff: RecordId, team: RecordId },
     PaidTransferPreview { athlete: RecordId, team: RecordId, fee: f64 },

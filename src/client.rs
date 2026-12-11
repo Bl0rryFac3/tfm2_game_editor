@@ -84,6 +84,7 @@ enum Action {
     ResetScope,
     UseRosterFilter,
     ChangeTransferSource,
+    Offer(crate::protocol::OfferAction),
     PerformancePreview,
     PerformanceApply,
     Search,
@@ -671,6 +672,9 @@ impl EditorClient {
             ("set_all".into(), Action::SetAll),
             ("reset_scope".into(), Action::ResetScope),
             ("use_roster".into(), Action::UseRosterFilter),
+            ("limit_offer_wage".into(), Action::Offer(crate::protocol::OfferAction::LimitWage)),
+            ("accept_offer".into(), Action::Offer(crate::protocol::OfferAction::Accept)),
+            ("clear_cooldown".into(), Action::Offer(crate::protocol::OfferAction::ClearCooldown)),
             ("change_source".into(), Action::ChangeTransferSource),
             ("performance_preview".into(), Action::PerformancePreview),
             ("performance_apply".into(), Action::PerformanceApply),
@@ -1663,6 +1667,12 @@ impl State {
                     self.route(ctx, Area::Transfers);
                 }
             }
+            Action::Offer(action) => {
+                if let Some(source) = self.transfer_source.as_ref().filter(|r| r.kind == RecordKind::Athlete) {
+                    let request = Request::OfferPreview { athlete: source.id, action };
+                    self.request(ctx, PendingKind::Preview(PreviewKind::Section), request);
+                }
+            }
             Action::ChangeTransferSource => {
                 self.transfer_source = None;
                 self.transfer_destination = None;
@@ -2566,6 +2576,10 @@ impl State {
         }
         visible(ctx, "change_source", shown && self.transfer_source.is_some());
         let staff_move = self.transfer_source.as_ref().is_some_and(|record| record.kind == RecordKind::Staff);
+        for key in ["accept_offer", "clear_cooldown", "limit_offer_wage"] {
+            visible(ctx, key, shown && !staff_move && self.transfer_source.is_some());
+            btn_text(ctx, key, t(key));
+        }
         let fee_shown = shown && !staff_move && self.transfer_source.as_ref().is_some_and(|record| !record.free_agent);
         visible(ctx, "fee_label", fee_shown);
         visible(ctx, "transfer_fee", fee_shown);
@@ -3185,6 +3199,9 @@ tfm2_game_editor:empty {
     label(&mut source, "transfer_source", (391, 200, 616, 30), 18, text_color, false);
     label(&mut source, "transfer_destination", (391, 244, 616, 30), 18, text_color, false);
     button(&mut source, "change_source", (391, 290, 204, 33), false);
+    button(&mut source, "limit_offer_wage", (391, 523, 300, 34), false);
+    button(&mut source, "accept_offer", (391, 480, 300, 34), false);
+    button(&mut source, "clear_cooldown", (705, 480, 300, 34), false);
     label(&mut source, "fee_label", (391, 340, 616, 27), 17, text_color, false);
     input(&mut source, "transfer_fee", (391, 371, 265, 36));
     label(&mut source, "transfer_note", (391, 415, 616, 50), 15, muted, false);

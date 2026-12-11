@@ -43,3 +43,9 @@ The staff transfer review showed one affected record for 369, from Avalanche Gia
 Under Players or Staff, select a signed record and open Contracts → End contract. Review the club-to-free-agent change before Apply. The server checks the full contract again and rejects unresolved recruitment or transfer offers. This edit changes the contract directly. Native severance, lineup reassignment, and club payroll side effects still need independent checks.
 
 In the disposable v0.8.0 career, coach 369 retained the move to Abyss Stalkers after a full restart. The editor then released 369 and player 13lue from that club. After saving, restarting TFM2, and loading the career, both appeared under Free agents. The Windows x64 build passed, alongside 56 automated tests covering the editor and configuration helper.
+
+### Negotiation actions
+
+Choose a player in Transfers, then choose **Accept pending offer**, **Clear negotiation cooldown**, or **Apply wage limits to offer**. Review the proposed changes and apply them. These actions target the current club's existing requests for that player. Wage limits use the weekly bounds saved in Economy and apply to the latest waiting salary offer. The game processes the resulting negotiation on its own schedule.
+
+The Windows x64 release build succeeded and 58 automated tests passed. Fixtures cover rival clubs, previous offer rounds, unchanged incentives, and a missing wage policy. Native processing of an edited offer and save/reload persistence still need a live check.

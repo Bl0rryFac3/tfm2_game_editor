@@ -1,4 +1,9 @@
 {
+  "limit_offer_wage": "Áp giới hạn lương cho đề nghị",
+  "set_offer_limits_first": "Hãy lưu giới hạn lương tuần trong mục Kinh tế trước.",
+  "accept_offer": "Chấp nhận đề nghị đang chờ",
+  "clear_cooldown": "Bỏ thời gian chờ đàm phán",
+  "no_matching_offer": "Câu lạc bộ của bạn không có đề nghị phù hợp cho tuyển thủ này.",
   "release_contract": "Chấm dứt hợp đồng",
   "release_pending_offers": "Xử lý các đề nghị đang chờ trước khi chấm dứt hợp đồng.",
   "staff_move_note": "Chuyển nhân viên và giữ vai trò cùng điều khoản hợp đồng hiện tại.",

@@ -38,7 +38,7 @@ pub(crate) fn save(ctx: &mut StableServerCtx<'_>, policy: Option<SigningPolicy>)
 }
 
 impl SigningPolicy {
-    fn bounds(self) -> Result<SalaryBounds, &'static str> {
+    pub(crate) fn bounds(self) -> Result<SalaryBounds, &'static str> {
         SalaryBounds::new(self.min, self.max)
     }
 

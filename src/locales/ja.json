@@ -1,4 +1,9 @@
 {
+  "limit_offer_wage": "オファーに給与制限を適用",
+  "set_offer_limits_first": "まず財政画面で週給の制限を保存してください。",
+  "accept_offer": "保留中のオファーを承認",
+  "clear_cooldown": "交渉の待機期間を解除",
+  "no_matching_offer": "この選手に自クラブからの該当するオファーはありません。",
   "release_contract": "契約解除",
   "release_pending_offers": "契約を解除する前に保留中のオファーを処理してください。",
   "staff_move_note": "役職と契約条件を維持してスタッフを移籍させます。",

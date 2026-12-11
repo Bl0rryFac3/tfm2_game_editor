@@ -1,4 +1,9 @@
 {
+  "limit_offer_wage": "Apply wage limits to offer",
+  "set_offer_limits_first": "Save your weekly signing limits under Economy first.",
+  "accept_offer": "Accept pending offer",
+  "clear_cooldown": "Clear negotiation cooldown",
+  "no_matching_offer": "This player has no matching offer from your club.",
   "release_contract": "End contract",
   "release_pending_offers": "Resolve pending offers before ending this contract.",
   "staff_move_note": "Move this staff member with their current role and contract terms.",

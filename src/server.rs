@@ -1,3 +1,4 @@
+mod negotiation;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -45,6 +46,7 @@ struct Preview {
 
 enum Operation {
     Edits(Vec<Edit>),
+    Offer { athlete: RecordId, team: RecordId, before: Value, after: Value },
     Release { kind: RecordKind, id: RecordId, contract: Value },
     StaffMove { staff: RecordId, team: RecordId, contract: Value },
     Transfer { athlete: RecordId, team: RecordId, quote: TransferQuote },
@@ -206,6 +208,14 @@ impl EditorState {
             Request::SalaryPreview { min, max } => self.preview_salaries(ctx, min, max, None),
             Request::ScopedSalaryPreview { min, max, scope } => self.preview_salaries(ctx, min, max, scope),
             Request::TransferPreview { athlete, team } => self.preview_transfer(ctx, athlete, team, None),
+            Request::OfferPreview { athlete, action } => {
+                self.preview = None;
+                let team = owner.ok_or("owner_team_required")?;
+                let before = records::player_contract(ctx, athlete)?;
+                let player = records::detail(ctx, RecordKind::Athlete, athlete)?.summary;
+                let (after, changes) = negotiation::propose(&before, team, &player.name, action, self.signing_policy)?;
+                Ok(self.store_preview(Operation::Offer { athlete, team, before, after }, changes))
+            }
             Request::ReleasePreview { kind, id } => {
                 self.preview = None;
                 let contract = roster_contract(ctx, kind, id)?;
@@ -333,7 +343,7 @@ impl EditorState {
         self.next_token = self.next_token.wrapping_add(1).max(1);
         let affected = match &operation {
             Operation::Edits(edits) => edits.iter().map(|edit| (edit.kind, edit.id)).collect::<BTreeSet<_>>().len(),
-            Operation::Release { .. } | Operation::Transfer { .. } | Operation::StaffMove { .. } => 1,
+            Operation::Offer { .. } | Operation::Release { .. } | Operation::Transfer { .. } | Operation::StaffMove { .. } => 1,
         };
         let preview = Preview { token: self.next_token, changes, operation, affected };
         let response = preview.response(0);
@@ -434,6 +444,15 @@ impl EditorState {
                 self.undo = undo;
                 self.index.clear();
                 Ok(Response::Applied { count: edits.len() })
+            }
+            Operation::Offer { athlete, team, before, after } => {
+                if owner != Some(team) { return Err("owner_team_required".into()); }
+                if records::player_contract(ctx, athlete)? != before { return Err("stale_preview".into()); }
+                let edit = Edit { kind: RecordKind::Athlete, id: athlete, key: "contract".into(), before, after };
+                records::write_checked(ctx, &edit, "contract", &edit.before, &edit.after)?;
+                self.undo.clear();
+                self.index.clear();
+                Ok(Response::Applied { count: 1 })
             }
             Operation::Release { kind, id, contract } => {
                 if roster_contract(ctx, kind, id)? != contract { return Err("stale_preview".into()); }
