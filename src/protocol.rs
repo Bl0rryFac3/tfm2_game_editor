@@ -118,6 +118,7 @@ pub enum EditScope {
 pub enum SectionBatchAction {
     Max,
     Set(i64),
+    Adjust(i64),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

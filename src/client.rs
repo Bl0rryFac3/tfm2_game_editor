@@ -73,6 +73,10 @@ enum Action {
     Scope,
     MaxAll,
     SetAll,
+    AdjustAll,
+    ToggleColumn(usize),
+    ResetColumns,
+    BrowseRosterTeams,
     ResetScope,
     UseRosterFilter,
     ChangeTransferSource,
@@ -220,6 +224,8 @@ struct EditorWorkspace {
     #[serde(default)]
     compact: Option<bool>,
     #[serde(default)]
+    hidden_columns: BTreeSet<String>,
+    #[serde(default)]
     lists: BTreeMap<String, BTreeSet<RecordId>>,
     #[serde(default)]
     tags: BTreeMap<RecordId, String>,
@@ -295,7 +301,10 @@ struct Review {
 struct State {
     compact: bool,
     page_size: usize,
+    panel_width: usize,
     can_resize: bool,
+    roster_picker: bool,
+    hidden_columns: BTreeSet<String>,
     in_career: bool,
     open: bool,
     dirty: bool,
@@ -334,7 +343,10 @@ impl Default for State {
         Self {
             compact: false,
             page_size: PAGE_SIZE,
+            panel_width: 1060,
             can_resize: false,
+            roster_picker: false,
+            hidden_columns: BTreeSet::new(),
             in_career: false,
             open: false,
             dirty: true,
@@ -404,6 +416,8 @@ impl StableExtension for EditorClient {
                     if let Ok(mut actions) = self.actions.lock() { actions.clear(); }
                 }
                 state.workspace = EditorWorkspace::load(ctx);
+                state.hidden_columns = state.workspace.as_ref()
+                    .map_or_else(BTreeSet::new, |workspace| workspace.hidden_columns.clone());
                 if !state.open {
                     if let Some(compact) = state.workspace.as_ref().and_then(|workspace| workspace.compact) {
                         state.compact = compact;
@@ -604,6 +618,7 @@ impl EditorClient {
             height = height.min(712);
         }
         state.page_size = (height - 383) / 24;
+        state.panel_width = width;
         if !ctx.ui_spawn_source(CAREER_ROOT, &layout(width, height, state.page_size)) {
             if !state.mount_failed {
                 eprintln!("[Game Editor] The game rejected the editor UI template.");
@@ -631,6 +646,9 @@ impl EditorClient {
             ("scope".into(), Action::Scope),
             ("economy_scope".into(), Action::Scope),
             ("max_all".into(), Action::MaxAll),
+            ("adjust_all".into(), Action::AdjustAll),
+            ("reset_columns".into(), Action::ResetColumns),
+            ("browse_roster_teams".into(), Action::BrowseRosterTeams),
             ("set_all".into(), Action::SetAll),
             ("reset_scope".into(), Action::ResetScope),
             ("use_roster".into(), Action::UseRosterFilter),
@@ -674,6 +692,9 @@ impl EditorClient {
             (format!("route_{index}"), Action::Route(area))));
         handlers.extend((0..SECTION_TABS).map(|index|
             (format!("section_{index}"), Action::Section(index))));
+        handlers.extend((0..COMPARISON_COLUMNS.len()).map(|index| {
+            (format!("column_{index}"), Action::ToggleColumn(index))
+        }));
         handlers.extend(COMPARISON_COLUMNS.iter().enumerate().filter_map(|(index, (_, _, sort))| {
             Some((format!("comparison_header_{index}"), Action::SortBy((*sort)?)))
         }));
@@ -923,6 +944,7 @@ impl State {
     }
 
     fn route(&mut self, ctx: &mut StableClient<'_>, area: Area) {
+        self.roster_picker = false;
         let kind = match area {
             Area::Search => self.search_kind,
             Area::Players => RecordKind::Athlete,
@@ -1382,6 +1404,8 @@ impl State {
                             set_input(ctx, "transfer_fee", "0");
                             self.switch_browser(ctx, Area::Transfers, RecordKind::Team);
                         }
+                    } else if self.roster_picker && record.kind == RecordKind::Team {
+                        self.open_roster(ctx, record);
                     } else {
                         self.browse.comparison = false;
                         self.load_detail(ctx, record.kind, record.id);
@@ -1518,12 +1542,33 @@ impl State {
             Action::NextFieldChoice => self.next_field_choice(ctx),
             Action::Scope => self.cycle_scope(),
             Action::MaxAll => self.preview_section(ctx, SectionBatchAction::Max),
-            Action::SetAll => {
+            Action::SetAll | Action::AdjustAll => {
                 if let Ok(value) = get_input(ctx, "batch_value").trim().parse::<i64>() {
-                    self.preview_section(ctx, SectionBatchAction::Set(value));
+                    if action == Action::AdjustAll && value == 0 {
+                        self.status("invalid_value");
+                        return;
+                    }
+                    let operation = if action == Action::AdjustAll {
+                        SectionBatchAction::Adjust(value)
+                    } else {
+                        SectionBatchAction::Set(value)
+                    };
+                    self.preview_section(ctx, operation);
                 } else {
                     self.status("invalid_value");
                 }
+            }
+            Action::ToggleColumn(index) if self.comparison_visible() => {
+                if let Some((key, _, _)) = COMPARISON_COLUMNS.get(index) {
+                    if !self.hidden_columns.remove(*key) {
+                        self.hidden_columns.insert((*key).to_owned());
+                    }
+                    self.save_columns(ctx);
+                }
+            }
+            Action::ResetColumns if self.comparison_visible() => {
+                self.hidden_columns.clear();
+                self.save_columns(ctx);
             }
             Action::ResetScope => {
                 if let Some(scope) = self.record_scope() {
@@ -1586,26 +1631,16 @@ impl State {
                 self.transfer_destination = None;
                 self.switch_browser(ctx, Area::Transfers, RecordKind::Athlete);
             }
+            Action::BrowseRosterTeams if self.area == Area::Players => {
+                self.route(ctx, Area::Teams);
+                self.roster_picker = true;
+            }
             Action::UseRosterFilter => {
                 if let Some(team) = self.browse.detail.as_ref()
                     .filter(|detail| detail.summary.kind == RecordKind::Team)
                     .map(|detail| detail.summary.clone())
                 {
-                    self.roster_filter = Some(team.clone());
-                    if self.area.browse() {
-                        self.browser_cache.insert(
-                            (self.area, self.kind), std::mem::take(&mut self.browse),
-                        );
-                    }
-                    let key = (Area::Players, RecordKind::Athlete);
-                    self.browse = self.browser_cache.remove(&key).unwrap_or_default();
-                    self.area = key.0;
-                    self.kind = key.1;
-                    self.browse.filters.team = Some(team.id);
-                    self.filter_draft = None;
-                    set_input(ctx, "query", &self.browse.query);
-                    self.fill_active(ctx);
-                    self.list(ctx, 0);
+                    self.open_roster(ctx, team);
                 }
             }
             Action::PerformancePreview => {
@@ -1641,6 +1676,36 @@ impl State {
             Action::Undo => self.request(ctx, PendingKind::Undo, Request::Undo),
             _ => {}
         }
+    }
+
+    fn open_roster(&mut self, ctx: &mut StableClient<'_>, team: RecordSummary) {
+        self.roster_picker = false;
+        self.roster_filter = Some(team.clone());
+        self.browser_cache.insert((self.area, self.kind), std::mem::take(&mut self.browse));
+        let key = (Area::Players, RecordKind::Athlete);
+        self.browse = self.browser_cache.remove(&key).unwrap_or_default();
+        self.area = key.0;
+        self.kind = key.1;
+        self.browse.filters = BrowseFilters { team: Some(team.id), ..BrowseFilters::default() };
+        self.browse.query.clear();
+        self.browse.detail = None;
+        self.browse.active_field = None;
+        self.browse.selection.clear();
+        self.browse.hidden_selected = 0;
+        self.browse.active_saved_list = None;
+        self.batch_scope = ScopeChoice::Current;
+        self.filter_draft = None;
+        set_input(ctx, "query", "");
+        self.fill_active(ctx);
+        self.list(ctx, 0);
+    }
+
+    fn save_columns(&mut self, ctx: &mut StableClient<'_>) {
+        if let Some(mut workspace) = self.workspace.clone().filter(|_| ctx.save_can_write()) {
+            workspace.hidden_columns.clone_from(&self.hidden_columns);
+            self.write_workspace(ctx, workspace);
+        }
+        self.dirty = true;
     }
 
     fn selected_players(&self) -> Option<&Browser> {
@@ -1902,6 +1967,10 @@ impl State {
                 (transfer && self.transfer_source.is_some() && self.transfer_destination.is_some())));
 
         let show_list = browse && !filters && !review;
+        visible(ctx, "browse_roster_teams", show_list && self.area == Area::Players);
+        btn_text(ctx, "browse_roster_teams", t("choose_roster"));
+        visible(ctx, "roster_picker_hint", show_list && self.roster_picker);
+        text(ctx, "roster_picker_hint", t("choose_roster_hint"));
         self.draw_browser(ctx, show_list, records);
         self.draw_filters(ctx, browse && filters && !review);
         self.draw_record(ctx, records && !review && !comparison, scope.as_ref(), scoped_drafts, !filters);
@@ -2062,9 +2131,31 @@ impl State {
             format!("{}{suffix}", locale.text(key))
         };
         btn_text(ctx, "comparison_name", &heading("sort_name", Some(BrowseSort::Name)));
-        for (column, (key, _, sort)) in COMPARISON_COLUMNS.iter().enumerate() {
+        visible(ctx, "columns_caption", shown);
+        text(ctx, "columns_caption", locale.text("scout_columns"));
+        visible(ctx, "reset_columns", shown && !self.hidden_columns.is_empty());
+        btn_text(ctx, "reset_columns", locale.text("reset_columns"));
+        let step = self.panel_width.saturating_sub(1060) / (COMPARISON_COLUMNS.len() + 1);
+        let mut x = 515 + step;
+        for (column, (key, width, sort)) in COMPARISON_COLUMNS.iter().enumerate() {
+            let toggle = format!("column_{column}");
+            let enabled = !self.hidden_columns.contains(*key);
+            visible(ctx, &toggle, shown);
+            if shown {
+                btn_text(ctx, &toggle, &format!("{}  {}", if enabled { "✓" } else { "○" }, locale.text(key)));
+                highlight(ctx, &toggle, enabled);
+            }
             let name = format!("comparison_header_{column}");
-            visible(ctx, &name, shown);
+            visible(ctx, &name, shown && enabled);
+            if shown && enabled {
+                let position = format!("x: {x}px;");
+                ctx.ui_set_properties(&path(&name), &position);
+                for row in 0..self.browse.records.len().min(self.page_size) {
+                    let node = format!("comparison_cell_{row}_{column}");
+                    ctx.ui_set_properties(&path(&node), &position);
+                }
+                x += width + step;
+            }
             if sort.is_some() {
                 btn_text(ctx, &name, &heading(key, *sort));
                 highlight(ctx, &name, *sort == Some(self.browse.sort));
@@ -2079,7 +2170,8 @@ impl State {
             visible(ctx, &name, record.is_some());
             visible(ctx, &select, record.is_some());
             for column in 0..COMPARISON_COLUMNS.len() {
-                visible(ctx, &format!("comparison_cell_{row}_{column}"), record.is_some());
+                visible(ctx, &format!("comparison_cell_{row}_{column}"), record.is_some()
+                    && !self.hidden_columns.contains(COMPARISON_COLUMNS[column].0));
             }
             if let Some(record) = record {
                 let tag = self.workspace.as_ref().and_then(|workspace| workspace.tags.get(&record.id))
@@ -2208,6 +2300,8 @@ impl State {
         for node in ["batch_value", "batch_value_label", "set_all"] { visible(ctx, node, batch && fields > 0); }
         btn_text(ctx, "set_all", t(if section == Section::Team { "set_budgets" }
             else if checked { "mastery_set_checked" } else { "set_all" }));
+        visible(ctx, "adjust_all", batch && fields > 0 && section != Section::Team);
+        btn_text(ctx, "adjust_all", t("adjust_by"));
         visible(ctx, "max_all", batch && fields > 0 && section != Section::Team);
         btn_text(ctx, "max_all", t(if checked { "mastery_max_checked" } else if section == Section::Stats { "max_attributes" } else { "max_all" }));
         visible(ctx, "mastery_subset", mastery);
@@ -2846,6 +2940,13 @@ tfm2_game_editor:empty {
     button(&mut source, "reset_filters", (39, 506, 147, 33), false);
     button(&mut source, "apply_filters", (195, 506, 147, 33), true);
 
+    button(&mut source, "browse_roster_teams", (440, 15, 195, 32), false);
+    label(&mut source, "roster_picker_hint", (391, 205, 625, 38), 16, muted, false);
+    label(&mut source, "columns_caption", (39, 235, 295, 24), 15, muted, false);
+    for index in 0..COMPARISON_COLUMNS.len() {
+        button(&mut source, &format!("column_{index}"), (39, 264 + index * 32, 303, 28), false);
+    }
+    button(&mut source, "reset_columns", (39, 490, 303, 29), false);
     label(&mut source, "detail_title", (391, 119, 626, 32), 23, text_color, false);
     label(&mut source, "detail_hint", (391, 152, 626, 27), 15, muted, false);
     for index in 0..SECTION_TABS {
@@ -2946,7 +3047,8 @@ tfm2_game_editor:empty {
     input(&mut source, "batch_value", (391, 598, 117, 29));
     button(&mut source, "set_all", (514, 598, 163, 29), false);
     button(&mut source, "max_all", (683, 598, 160, 29), true);
-    button(&mut source, "reset_scope", (849, 598, 169, 29), false);
+    button(&mut source, "adjust_all", (849, 598, 169, 29), false);
+    button(&mut source, "reset_scope", (849, 578, 169, 19), false);
 
     label(&mut source, "transfer_source", (391, 200, 616, 30), 18, text_color, false);
     label(&mut source, "transfer_destination", (391, 244, 616, 30), 18, text_color, false);

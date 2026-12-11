@@ -620,3 +620,35 @@ fn benchmark_full_roster_sdk_fixture() {
         );
     }
 }
+
+#[test]
+fn signed_attribute_adjustment_uses_each_players_value_and_preserves_scope() {
+    let mut fixture = Fixture::with_full_attributes();
+    let original = fixture.athletes.clone();
+    let mut editor = EditorState::default();
+    for (delta, expected) in [(5, 45), (-5, 35), (i64::MAX, 100)] {
+        let token = fixture.with_context(|ctx| {
+            let reply = editor.handle(ctx, Request::SectionPreview {
+                kind: RecordKind::Athlete,
+                scope: EditScope::Ids(vec![1]),
+                section: Section::Stats,
+                action: SectionBatchAction::Adjust(delta),
+            }).unwrap();
+            let Response::Preview { token, affected: 1, total: 12, .. } = reply else {
+                panic!("expected 12 changes for a single athlete, got {reply:?}");
+            };
+            token
+        });
+        assert_eq!(fixture.athletes, original);
+        fixture.with_context(|ctx| {
+            assert!(matches!(editor.handle(ctx, Request::Apply { token }), Ok(Response::Applied { count: 12 })));
+        });
+        assert_eq!(fixture.athletes[&1]["stat"]["last_hit"], expected);
+        assert_eq!(fixture.athletes[&1]["stat"]["top"], original[&1]["stat"]["top"]);
+        assert_eq!(fixture.athletes[&2], original[&2]);
+        fixture.with_context(|ctx| {
+            assert!(matches!(editor.handle(ctx, Request::Undo), Ok(Response::Applied { count: 12 })));
+        });
+        assert_eq!(fixture.athletes, original);
+    }
+}

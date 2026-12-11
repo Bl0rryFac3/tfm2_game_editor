@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ const INDEX_MAX_AGE: Duration = Duration::from_secs(15);
 #[derive(Default)]
 pub struct EditorServer {
     state: Mutex<EditorState>,
+    roster_index_stale: AtomicBool,
 }
 
 #[derive(Default)]
@@ -52,9 +54,7 @@ impl StableServerExtension for EditorServer {
     }
 
     fn after_management_tick(&self, _ctx: &mut StableServerCtx<'_>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.index.clear();
-        }
+        self.roster_index_stale.store(true, Ordering::Release);
     }
 
     fn handle_command(
@@ -73,7 +73,12 @@ impl StableServerExtension for EditorServer {
             command.sender_player_id.and_then(|actor| ctx.player_team_id(actor))
         });
         let result = self.state.lock().map_err(|_| "editor_unavailable".to_owned())
-            .and_then(|mut state| state.handle_owned(ctx, request, owner));
+            .and_then(|mut state| {
+                if self.roster_index_stale.swap(false, Ordering::AcqRel) {
+                    state.index.clear();
+                }
+                state.handle_owned(ctx, request, owner)
+            });
         let response = result.unwrap_or_else(Response::Error);
         if let Ok(bytes) = serde_json::to_vec(&response) {
             ctx.emit_event(command.reply_target(), EVENT, &bytes);
@@ -223,7 +228,7 @@ impl EditorState {
         self.preview = None;
         if !matches!((kind, section), (RecordKind::Athlete, Section::Stats | Section::Mastery)
             | (RecordKind::Staff, Section::Staff) | (RecordKind::Team, Section::Team))
-            || matches!((section, action), (Section::Team, SectionBatchAction::Max))
+            || matches!((section, action), (Section::Team, SectionBatchAction::Max | SectionBatchAction::Adjust(_)))
         {
             return Err("unsupported_bulk_group".into());
         }
@@ -242,6 +247,13 @@ impl EditorState {
                     SectionBatchAction::Max => max,
                     SectionBatchAction::Set(value) if (min..=max).contains(&value) => value,
                     SectionBatchAction::Set(_) => return Err("bulk_value_out_of_range".into()),
+                    SectionBatchAction::Adjust(delta) => {
+                        let current = field.value.as_i64().ok_or("bulk_field_unavailable")?;
+                        if !(min..=max).contains(&current) {
+                            return Err("bulk_value_out_of_range".into());
+                        }
+                        current.saturating_add(delta).clamp(min, max)
+                    }
                 };
                 edits.push(Edit { kind, id, key: field.key, before: field.value, after: json!(value) });
                 if edits.len() > MAX_EDITS {
