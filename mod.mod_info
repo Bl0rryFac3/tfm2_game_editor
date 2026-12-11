@@ -1,8 +1,8 @@
 {
   "name": "Game Editor",
   "author": "Bl0rryFac3",
-  "version": "1.0.0",
-  "description": "In-game career editor with roster comparisons, saved lists, player traits, contracts, team finances, and a reversible Windows graphics preset.",
+  "version": "1.1.0",
+  "description": "In-game career editor with customizable scouting columns, roster and trait editing, contracts, team finances, and optional signing salary limits.",
   "last_updated": "2026-12-11",
   "dependencies": [
     {
