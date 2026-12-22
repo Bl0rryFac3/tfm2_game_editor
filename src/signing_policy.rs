@@ -8,14 +8,16 @@ use crate::records;
 
 const POLICY_KEY: &str = "signing_salary_policy_v1";
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
 pub(crate) struct SigningPolicy {
     pub min: Option<i64>,
     pub max: Option<i64>,
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TransferCompleted {
+    from_team_id: serde_json::Value,
     athlete_id: RecordId,
     to_team_id: RecordId,
 }
@@ -38,7 +40,7 @@ pub(crate) fn save(ctx: &mut StableServerCtx<'_>, policy: Option<SigningPolicy>)
 }
 
 impl SigningPolicy {
-    fn bounds(self) -> Result<SalaryBounds, &'static str> {
+    pub(crate) fn bounds(self) -> Result<SalaryBounds, &'static str> {
         SalaryBounds::new(self.min, self.max)
     }
 
@@ -47,21 +49,36 @@ impl SigningPolicy {
             return None;
         }
         let transfer: TransferCompleted = serde_json::from_str(&event.payload_json).ok()?;
+        let origin = match transfer.from_team_id {
+            serde_json::Value::Null => None,
+            v => Some(usize::try_from(v.as_u64()?).ok()?),
+        };
+        let d = records::read_document(ctx, RecordKind::Athlete, transfer.athlete_id).ok()?;
+        if !crate::server::employment::event_origin(&d, origin, transfer.to_team_id) {
+            return None;
+        }
         self.edit_for_transfer(ctx, transfer.athlete_id, transfer.to_team_id)
     }
 
     pub(crate) fn edit_for_transfer(self, ctx: &StableServerCtx<'_>, athlete: RecordId, destination: RecordId) -> Option<Edit> {
-        let (team, field) = records::signed_wage_and_team(ctx, athlete).ok()??;
-        if team != destination {
-            return None;
+        self.checked_adjustment(ctx, athlete, destination).ok().flatten()
+    }
+
+    pub(crate) fn checked_adjustment(self, ctx: &StableServerCtx<'_>, athlete: RecordId, destination: RecordId)
+        -> Result<Option<Edit>, String>
+    {
+        let (team, field) = records::signed_wage_and_team(ctx, athlete)?.ok_or("wage_unavailable")?;
+        if team != destination { return Err("stale_preview".into()); }
+        let after = self.bounds()?.clamp(&field.value)?;
+        if after != field.value && !crate::server::employment::eligible(ctx, athlete)? {
+            return Ok(None);
         }
-        let after = self.bounds().ok()?.clamp(&field.value).ok()?;
-        (after != field.value).then_some(Edit {
+        Ok((after != field.value).then_some(Edit {
             kind: RecordKind::Athlete,
             id: athlete,
             key: field.key,
             before: field.value,
             after,
-        })
+        }))
     }
 }

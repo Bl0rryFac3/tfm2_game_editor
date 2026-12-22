@@ -1,26 +1,33 @@
-# TFM2 v0.8.0 follow-up
+# Playing with Game Editor v1.2
 
-## Editor changes
+## Before you save
 
-- **Adjust by (+/−)** adds a signed amount to each field's own current value in the selected scope. Results respect the bounds of each field and appear in the existing review before apply. Undo restores the original values.
-- **Columns** in Search lets the user choose which comparison fields appear. Name and selection stay visible. Column preferences save with the career.
-- **Choose team roster** in Players opens the team browser. Use Filters to narrow the region and select a team to show its roster. Switching teams clears the old roster's detail and selection.
-- The calendar hook marks the roster index stale. The next editor request handles cache invalidation. With signing limits off, calendar ticks skip the editor state lock and transfer-event processing.
-- **Economy → Save signing limits** stores an optional weekly minimum and maximum for completed signings and transfers. **Turn signing limits off** disables it. Save the career to keep the setting. Existing wages can be reviewed separately with the one-off salary preview.
-- Communication shows numeric values in the Current column and puts the selected region's availability or learned status beside its editor controls.
+- Keep a separate backup. The editor operates on the career you have open. The game can still receive **S** to save and **Space** to advance the calendar.
+- In a player preview, **Cancel** returns to the draft. **Discard draft** clears it. After **Apply**, check the player in the game before saving.
+- Undo covers the last supported change while the record still matches. A transfer, another edit or a reload can make it unavailable. Undo cannot recover an earlier save.
+- If the terms or the player changed during a review, refresh and review again. If the editor reports a failed recovery, leave without saving and reopen a known good copy.
 
-## Remaining support and verification
+## Contracts and pay
 
-| Request | TFM2 v0.8.0 finding |
-| --- | --- |
-| Salary limits and year-two inflation | The signing rule checks the live destination club and adjusts only the signed player's wage. It uses the editor transfer result and documented `TransferCompleted` events. Native and AI signing coverage still needs a live test. The SDK has no documented wage-demand or negotiation hook. The supplied disposable saves are year one, so inflation after year one still requires reproduction. |
-| Player releases and staff movement | The game offers Release Player from the player-controlled roster. The documented forced-transfer SDK operation handles athletes and real clubs. Editor release and staff moves need an authoritative operation or evidence that the roster, lineups, contract history and finances stay consistent across save and reload. |
-| Training, retirement, and active-career competition rules | The Stable SDK documents starting-option writes in the New Game scene. The management events are post-event notices and do not cover per-player training grants, retirement decisions, or active draft rule changes. |
-| Spoilers and skips | The native options layout exposes Skip Set Feedback and a Ban/Pick Showcase display preference. A startup transition operation does not appear in the Stable SDK. |
-| Quick selection and favorites | The native draft contains champion search and tier filters. The official draft hooks cover AI decisions. A real ban and pick are still needed to verify the native workflow. |
-| Trait catalog | The v0.8 athlete localization identifies Aggressive Playstyle, Defensive Playstyle, Fight Joining, Lane Ganking, Jungle Invading, and Lane Bush Ambush under Player Traits. Nerves of Steel and Chatterbox have separate Nature descriptions. The editor exposes the five previously mapped labels. A candidate Lane Bush Ambush field passed the editor readback but did not show in the native profile after save and reload. The build omits that mapping. |
-| In-game testing | Full trait and communication round trips, all screen and language combinations, and equal-save calendar timing comparisons remain outstanding. |
+A blank bonus amount removes a supported clause. A zero keeps a clause worth zero. For a league bonus, review the rank and amount together. The game decides whether a bonus pays out.
 
-The build passed 53 automated tests, including contract readback and idempotent wage adjustment for a matching completed transfer event. In Wine, the signing limit of 111,111 remained active after restarting the game and loading the disposable career. A free agent signed to Abyss Stalkers through Game Editor appeared at exactly 111,111 per week in Search. The disable control changed the status to Off. Restore size and Expand both worked in the same session.
+The editor protects agreements when loan records or the current employer are unclear. Check the agreement in the game before trying another transfer. A historical loan or an option amount alone cannot confirm a purchase.
 
-The new picker opened the 14-player Abyss Stalkers roster. A −5 preview affected only Albis and produced 12 bounded attribute changes. Apply updated the player, and the undo fixture restored the original values. The live scouting table hid Positions and moved the remaining columns left. In Communication, Max selected added Europe at 100 for 13lue while China stayed at 100. Remove learned region cleared Europe again. These two changes were verified with in-session readback. With the editor closed, the calendar advanced to the next news stop. This smoke test establishes normal progression through that step and provides no enabled-versus-disabled timing measurement.
+**Economy** separates existing wages from signing limits. Save the career to keep the signing policy. Negotiation demands are handled by the game. Check the resulting pay after a signing, especially for AI clubs.
+
+## Player rules
+
+Open **Players → Details → Player tools**. Check the player and club before applying a rule. One player can have active rules at a time. A reload or transfer stops the watch. Stopping a rule leaves earlier adjustments in place.
+
+- Training XP bonuses skip match updates, level boundaries and XP debt. Trait bonuses cover four known traits.
+- Mastery gains can double up to 100. Preventing mastery loss is a separate option.
+- Age protection covers observed losses in the eight core attributes from age 25. A recorded retirement decision can be postponed a year. A contract can still expire.
+- **Add 1 year once** changes the end date once. The recurring option adds a year immediately and another each time the player ages while the rule is active. If the player ages tomorrow, that can add two years in two days.
+
+## Graphics
+
+The graphics helper waits for the game to close before changing the selected display settings. Let it finish before reopening the game, updating the mod or restoring a backup. Use **Graphics** to review the proposed settings before confirming a change.
+
+## Compatibility
+
+The Windows x64 build targets Teamfight Manager 2 v0.8.0. Testing used the Windows game under Wine. Display scaling, file locking and the graphics helper after exit still need checks on native Windows. The full sequence from a natural retirement through a ceremony and staff appointment also needs a live season check.

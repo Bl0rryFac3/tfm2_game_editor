@@ -1,0 +1,19 @@
+{
+  "en": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "ko": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold"],
+  "vi": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "ja": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "de": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "pt-BR": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "tr": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "nl": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "ru": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "es-ES": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "fr": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "it": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "zh-hans": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSansSC/NotoSansSC-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "zh-hant": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSansTC/NotoSansTC-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "pl": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "th": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSansThai/NotoSansThai-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"],
+  "haw": ["asset/base/font/Roboto/Roboto-Bold", "asset/base/font/NotoSans/NotoSans-Bold", "asset/base/font/NotoSansJP/NotoSansJP-Bold", "asset/base/font/NotoSansKR/NotoSansKR-Bold"]
+}

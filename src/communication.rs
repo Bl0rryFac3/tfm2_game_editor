@@ -59,7 +59,7 @@ fn pending_xp(document: &Value) -> Option<&Map<String, Value>> {
         .as_object()
 }
 
-fn native_region(document: &Value) -> Option<RecordId> {
+pub(crate) fn native_region(document: &Value) -> Option<RecordId> {
     let origin = document.get("initial_stat")?.get("language")?.as_object()?;
     let mut native = origin
         .iter()

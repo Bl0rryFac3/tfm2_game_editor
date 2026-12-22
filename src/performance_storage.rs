@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::{PresetChange, PresetError, PresetField, PresetState, PresetStatus};
+use super::{Operation, PresetChange, PresetError, PresetField, PresetState, PresetStatus};
 
-const VERSION: u32 = 1;
+pub(super) const VERSION: u32 = 1;
 const MAX_JSON_BYTES: u64 = 64 * 1024;
 const FIELDS: [PresetField; 5] = [
     PresetField::ScreenMode,
@@ -18,13 +18,13 @@ const FIELDS: [PresetField; 5] = [
     PresetField::VerticalSync,
 ];
 
-type Config = Map<String, Value>;
+pub(super) type Config = Map<String, Value>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct Receipt {
-    version: u32,
-    active: Vec<PresetChange>,
-    last_error: Option<PresetError>,
+pub(super) struct Receipt {
+    pub(super) version: u32,
+    pub(super) active: Vec<PresetChange>,
+    pub(super) last_error: Option<PresetError>,
 }
 
 impl Default for Receipt {
@@ -37,30 +37,24 @@ impl Default for Receipt {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct Request {
-    version: u32,
-    game_pid: u32,
-    helper_pid: Option<u32>,
-    operation: Operation,
-    changes: Vec<PresetChange>,
-    applying: bool,
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Request {
+    pub(super) version: u32,
+    pub(super) game_pid: u32,
+    pub(super) helper_pid: Option<u32>,
+    pub(super) operation: Operation,
+    pub(super) changes: Vec<PresetChange>,
+    pub(super) applying: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-enum Operation {
-    Enable,
-    Restore,
-}
-
-struct Paths {
-    config: PathBuf,
-    receipt: PathBuf,
-    pending: PathBuf,
+pub(super) struct Paths {
+    pub(super) config: PathBuf,
+    pub(super) receipt: PathBuf,
+    pub(super) pending: PathBuf,
 }
 
 impl Paths {
-    fn new(game_dir: &Path) -> Self {
+    pub(super) fn new(game_dir: &Path) -> Self {
         let dir = game_dir.join("config").join("game");
         Self {
             config: dir.join("base.json"),
@@ -69,13 +63,13 @@ impl Paths {
         }
     }
 
-    fn config(&self) -> Result<Config, PresetError> {
+    pub(super) fn config(&self) -> Result<Config, PresetError> {
         let config: Config = read_json(&self.config).map_err(|_| PresetError::Config)?;
         check_config(&config)?;
         Ok(config)
     }
 
-    fn receipt(&self) -> Result<Receipt, PresetError> {
+    pub(super) fn receipt(&self) -> Result<Receipt, PresetError> {
         let receipt: Receipt = match read_json(&self.receipt) {
             Ok(receipt) => receipt,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Receipt::default()),
@@ -87,7 +81,7 @@ impl Paths {
         Ok(receipt)
     }
 
-    fn pending(&self) -> Result<Option<Request>, PresetError> {
+    pub(super) fn pending(&self) -> Result<Option<Request>, PresetError> {
         let request: Request = match read_json(&self.pending) {
             Ok(request) => request,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -171,7 +165,7 @@ fn restore_changes(config: &Config, active: &[PresetChange]) -> (Vec<PresetChang
     (changes, preserved)
 }
 
-fn matches_fields(config: &Config, changes: &[PresetChange], use_after: bool) -> bool {
+pub(super) fn matches_fields(config: &Config, changes: &[PresetChange], use_after: bool) -> bool {
     changes.iter().all(|change| {
         let expected = if use_after {
             &change.after
@@ -182,7 +176,7 @@ fn matches_fields(config: &Config, changes: &[PresetChange], use_after: bool) ->
     })
 }
 
-fn planned_status(config: &Config, receipt: &Receipt) -> PresetStatus {
+pub(super) fn planned_status(config: &Config, receipt: &Receipt) -> PresetStatus {
     if receipt.active.is_empty() {
         PresetStatus {
             state: PresetState::Off,
@@ -201,19 +195,7 @@ fn planned_status(config: &Config, receipt: &Receipt) -> PresetStatus {
     }
 }
 
-fn pending_status(request: &Request) -> PresetStatus {
-    PresetStatus {
-        state: match request.operation {
-            Operation::Enable => PresetState::PendingEnable,
-            Operation::Restore => PresetState::PendingRestore,
-        },
-        changes: request.changes.clone(),
-        preserved: 0,
-        last_error: None,
-    }
-}
-
-fn completed_receipt(request: &Request) -> Receipt {
+pub(super) fn completed_receipt(request: &Request) -> Receipt {
     Receipt {
         active: match request.operation {
             Operation::Enable => request.changes.clone(),
@@ -221,26 +203,6 @@ fn completed_receipt(request: &Request) -> Receipt {
         },
         ..Receipt::default()
     }
-}
-
-fn interrupted_receipt(config: &Config, receipt: Receipt, request: &Request) -> Receipt {
-    if request.applying && matches_fields(config, &request.changes, true) {
-        return completed_receipt(request);
-    }
-    Receipt {
-        last_error: Some(PresetError::Failed),
-        ..receipt
-    }
-}
-
-fn apply_changes(config: &mut Config, changes: &[PresetChange]) -> Result<(), PresetError> {
-    if !matches_fields(config, changes, false) {
-        return Err(PresetError::Stale);
-    }
-    for change in changes {
-        config.insert(change.field.config_key().to_owned(), change.after.clone());
-    }
-    Ok(())
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<T> {
@@ -257,7 +219,7 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> io::Result<T> {
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
-fn write_new_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
+pub(super) fn write_new_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(data).map_err(io::Error::other)?;
     let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
     if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
@@ -268,7 +230,7 @@ fn write_new_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     Ok(())
 }
 
-fn write_atomic_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
+pub(super) fn write_atomic_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let file_id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!("tmp-{}-{file_id}", std::process::id()));
@@ -288,27 +250,17 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(windows)]
 use windows::replace_file;
 #[cfg(windows)]
-pub use windows::{inspect, run_helper, schedule};
-
-#[cfg(windows)]
-mod windows {
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use std::os::windows::process::CommandExt;
-    use std::process::{self, Command, Stdio};
-
+pub(super) mod windows {
     use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
 
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_TIMEOUT: u32 = 258;
-    const INFINITE: u32 = 0xffff_ffff;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
-    const GAME_EXE: &str = "TeamfightManager2.exe";
-    const HELPER_EXE: &str = "game_editor_performance.exe";
+    pub(crate) const GAME_EXE: &str = "TeamfightManager2.exe";
+    pub(crate) const HELPER_EXE: &str = "game_editor_performance.exe";
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -324,30 +276,26 @@ mod windows {
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
     }
 
-    struct Process(*mut c_void);
+    pub(crate) struct Process(*mut c_void);
 
     impl Process {
-        fn open(pid: u32) -> Option<Self> {
+        pub(crate) fn wait_result(&self, timeout: u32) -> u32 {
+            unsafe { WaitForSingleObject(self.0, timeout) }
+        }
+
+        pub(crate) fn open(pid: u32) -> Option<Self> {
             let handle =
                 unsafe { OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             (!handle.is_null()).then_some(Self(handle))
         }
 
-        fn alive(&self) -> bool {
-            unsafe { WaitForSingleObject(self.0, 0) == WAIT_TIMEOUT }
-        }
-
-        fn image(&self) -> Option<PathBuf> {
+        pub(crate) fn image(&self) -> Option<PathBuf> {
             let mut buf = vec![0u16; 32_768];
             let mut len = buf.len() as u32;
             if unsafe { QueryFullProcessImageNameW(self.0, 0, buf.as_mut_ptr(), &mut len) } == 0 {
                 return None;
             }
             fs::canonicalize(std::ffi::OsString::from_wide(&buf[..len as usize])).ok()
-        }
-
-        fn wait(&self) -> bool {
-            unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
         }
     }
 
@@ -374,188 +322,9 @@ mod windows {
         Ok(())
     }
 
-    fn process_is_same(pid: u32, expected: &Path) -> bool {
-        Process::open(pid)
-            .is_some_and(|process| process.alive() && process.image().as_deref() == Some(expected))
-    }
-
-    fn current_game() -> Result<PathBuf, PresetError> {
-        let exe = fs::canonicalize(std::env::current_exe().map_err(|_| PresetError::Unavailable)?)
-            .map_err(|_| PresetError::Unavailable)?;
-        if !name_matches(&exe, GAME_EXE) {
-            return Err(PresetError::Unavailable);
-        }
-        Ok(exe)
-    }
-
-    fn name_matches(path: &Path, expected: &str) -> bool {
+    pub(crate) fn name_matches(path: &Path, expected: &str) -> bool {
         path.file_name()
             .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case(expected))
-    }
-
-    struct Current {
-        status: PresetStatus,
-        stale_receipt: Option<Receipt>,
-    }
-
-    fn current(paths: &Paths, game_exe: &Path, helper_exe: &Path) -> Result<Current, PresetError> {
-        let config = paths.config()?;
-        let receipt = paths.receipt()?;
-        let Some(request) = paths.pending()? else {
-            return Ok(Current {
-                status: planned_status(&config, &receipt),
-                stale_receipt: None,
-            });
-        };
-        if process_is_same(request.game_pid, game_exe)
-            || request.helper_pid.is_some_and(|pid| process_is_same(pid, helper_exe))
-            // A quick restart can reach this check while the worker starts.
-            || fs::metadata(&paths.pending)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age < std::time::Duration::from_secs(3))
-        {
-            return Ok(Current {
-                status: pending_status(&request),
-                stale_receipt: None,
-            });
-        }
-        let recovered = interrupted_receipt(&config, receipt, &request);
-        Ok(Current {
-            status: planned_status(&config, &recovered),
-            stale_receipt: Some(recovered),
-        })
-    }
-
-    fn game_paths(game_exe: &Path) -> Result<(Paths, PathBuf), PresetError> {
-        let game_dir = game_exe.parent().ok_or(PresetError::Unavailable)?;
-        let helper = game_dir.join("mods").join("game_editor").join(HELPER_EXE);
-        let helper = fs::canonicalize(helper).map_err(|_| PresetError::Helper)?;
-        Ok((Paths::new(game_dir), helper))
-    }
-
-    pub fn inspect() -> Result<PresetStatus, PresetError> {
-        let game = current_game()?;
-        let (paths, helper) = game_paths(&game)?;
-        Ok(current(&paths, &game, &helper)?.status)
-    }
-
-    pub fn schedule(expected: &PresetStatus) -> Result<PresetStatus, PresetError> {
-        let game = current_game()?;
-        let (paths, helper) = game_paths(&game)?;
-        let actual = current(&paths, &game, &helper)?;
-        let operation = match actual.status.state {
-            PresetState::Off => Operation::Enable,
-            PresetState::On => Operation::Restore,
-            _ => return Err(PresetError::Busy),
-        };
-        if &actual.status != expected {
-            return Err(PresetError::Stale);
-        }
-        if operation == Operation::Enable && actual.status.changes.is_empty() {
-            return Ok(actual.status);
-        }
-        if let Some(recovered) = actual.stale_receipt {
-            write_atomic_json(&paths.receipt, &recovered).map_err(|_| PresetError::Receipt)?;
-            fs::remove_file(&paths.pending).map_err(|_| PresetError::Receipt)?;
-        }
-        let request = Request {
-            version: VERSION,
-            game_pid: process::id(),
-            helper_pid: None,
-            operation,
-            changes: actual.status.changes,
-            applying: false,
-        };
-        write_new_json(&paths.pending, &request).map_err(|err| {
-            if err.kind() == io::ErrorKind::AlreadyExists {
-                PresetError::Busy
-            } else {
-                PresetError::Receipt
-            }
-        })?;
-        let spawned = Command::new(helper)
-            .arg(request.game_pid.to_string())
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        if spawned.is_err() {
-            let _ = fs::remove_file(&paths.pending);
-            return Err(PresetError::Helper);
-        }
-        Ok(pending_status(&request))
-    }
-
-    pub fn run_helper() -> Result<(), PresetError> {
-        let mut args = std::env::args_os().skip(1);
-        let pid = args
-            .next()
-            .and_then(|arg| arg.to_str().and_then(|arg| arg.parse::<u32>().ok()))
-            .filter(|pid| *pid != 0)
-            .ok_or(PresetError::Helper)?;
-        if args.next().is_some() {
-            return Err(PresetError::Helper);
-        }
-        let self_exe = fs::canonicalize(std::env::current_exe().map_err(|_| PresetError::Helper)?)
-            .map_err(|_| PresetError::Helper)?;
-        let editor_dir = self_exe.parent().ok_or(PresetError::Helper)?;
-        let mods_dir = editor_dir.parent().ok_or(PresetError::Helper)?;
-        if !name_matches(&self_exe, HELPER_EXE)
-            || !name_matches(editor_dir, "game_editor")
-            || !name_matches(mods_dir, "mods")
-        {
-            return Err(PresetError::Helper);
-        }
-        let root = mods_dir.parent().ok_or(PresetError::Helper)?;
-        let game_exe =
-            fs::canonicalize(root.join(OsStr::new(GAME_EXE))).map_err(|_| PresetError::Helper)?;
-        let paths = Paths::new(root);
-        let mut request = paths
-            .pending()?
-            .filter(|request| request.game_pid == pid && request.helper_pid.is_none())
-            .ok_or(PresetError::Helper)?;
-        request.helper_pid = Some(process::id());
-        write_atomic_json(&paths.pending, &request).map_err(|_| PresetError::Receipt)?;
-        let receipt = paths.receipt()?;
-        let mut applied = false;
-        let outcome = (|| {
-            let game = Process::open(pid).ok_or(PresetError::Helper)?;
-            if game.image().as_deref() != Some(&game_exe) || !game.wait() {
-                return Err(PresetError::Helper);
-            }
-            let mut config = paths.config()?;
-            let fresh = planned_status(&config, &receipt);
-            let expected_state = match request.operation {
-                Operation::Enable => PresetState::Off,
-                Operation::Restore => PresetState::On,
-            };
-            if fresh.state != expected_state || fresh.changes != request.changes {
-                return Err(PresetError::Stale);
-            }
-            apply_changes(&mut config, &request.changes)?;
-            request.applying = true;
-            write_atomic_json(&paths.pending, &request).map_err(|_| PresetError::Receipt)?;
-            if !request.changes.is_empty() {
-                write_atomic_json(&paths.config, &config).map_err(|_| PresetError::Failed)?;
-            }
-            applied = true;
-            Ok(())
-        })();
-
-        let receipt = if applied {
-            completed_receipt(&request)
-        } else {
-            Receipt {
-                last_error: outcome.err(),
-                ..receipt
-            }
-        };
-        write_atomic_json(&paths.receipt, &receipt).map_err(|_| PresetError::Receipt)?;
-        fs::remove_file(&paths.pending).map_err(|_| PresetError::Receipt)?;
-        receipt.last_error.map_or(Ok(()), Err)
     }
 }
 
@@ -563,7 +332,71 @@ mod windows {
 mod tests {
     use serde_json::json;
 
+    use super::super::commit::apply_changes;
+    use super::super::recovery::{interrupted_receipt, pending_status};
     use super::*;
+
+    #[test]
+    fn p45_legacy_pending_and_receipt_schema_still_round_trip() {
+        let fields = json!([{"field":"FrameLimit", "before":60, "after":30}]);
+        let doc = json!({"version":1,"game_pid":17,"helper_pid":null,"operation":"Enable",
+                         "changes":fields,"applying":false});
+        let mut req: Request = serde_json::from_value(doc.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&req).unwrap(), doc);
+        assert_eq!(pending_status(&req).state, PresetState::PendingEnable);
+        assert_eq!(
+            serde_json::to_value(completed_receipt(&req)).unwrap(),
+            json!({"version":1,"active":fields,"last_error":null})
+        );
+        req.operation = Operation::Restore;
+        assert_eq!(pending_status(&req).state, PresetState::PendingRestore);
+        assert_eq!(completed_receipt(&req), Receipt::default());
+    }
+
+    #[test]
+    fn p45_stale_last_field_does_not_partially_commit() {
+        let mut config = normal_config();
+        let changes = enable_changes(&config);
+        let last = changes.last().unwrap();
+        config.insert(last.field.config_key().into(), last.after.clone());
+        let original = config.clone();
+        assert_eq!(
+            apply_changes(&mut config, &changes),
+            Err(PresetError::Stale)
+        );
+        assert_eq!(config, original);
+    }
+
+    #[test]
+    fn p45_interrupted_restore_never_forgets_a_partially_restored_preset() {
+        let mut config = normal_config();
+        let changes = enable_changes(&config);
+        apply_changes(&mut config, &changes).unwrap();
+        let receipt = Receipt {
+            active: changes,
+            ..Receipt::default()
+        };
+        let request = Request {
+            version: VERSION,
+            game_pid: 17,
+            helper_pid: Some(18),
+            operation: Operation::Restore,
+            changes: planned_status(&config, &receipt).changes,
+            applying: true,
+        };
+        let first = &request.changes[0];
+        config.insert(first.field.config_key().into(), first.after.clone());
+        let partial = interrupted_receipt(&config, receipt.clone(), &request);
+        assert_eq!(partial.active, receipt.active);
+        assert_eq!(partial.last_error, Some(PresetError::Failed));
+        let rest = planned_status(&config, &partial);
+        assert_eq!(rest.preserved, 1);
+        apply_changes(&mut config, &rest.changes).unwrap();
+        assert_eq!(
+            interrupted_receipt(&config, receipt, &request),
+            Receipt::default()
+        );
+    }
 
     fn normal_config() -> Config {
         serde_json::from_value(json!({
@@ -648,6 +481,40 @@ mod tests {
         let recovered = interrupted_receipt(&config, off, &request);
         assert_eq!(planned_status(&config, &recovered).state, PresetState::On);
         assert_eq!(recovered.active, request.changes);
+    }
+
+    // Hold an actual Win32 handle denying replacement, in an empty private
+    // test directory. The production replacement must fail without partial
+    // writes or orphaned temporary files, then work once the handle closes.
+    #[cfg(windows)]
+    #[test]
+    fn p46_sharing_violation_preserves_bytes_then_allows_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "game-editor-lock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("base.json");
+        let before = normal_config();
+        write_new_json(&file, &before).unwrap();
+        let bytes = fs::read(&file).unwrap();
+        let mut after = before.clone();
+        apply_changes(&mut after, &enable_changes(&before)).unwrap();
+        assert_ne!(before, after);
+        let lock = OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        assert!(write_atomic_json(&file, &after).is_err());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        drop(lock);
+        write_atomic_json(&file, &after).unwrap();
+        assert_eq!(read_json::<Config>(&file).unwrap(), after);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]

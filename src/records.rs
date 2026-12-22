@@ -25,6 +25,8 @@ struct TraitSlot {
 
 // Verified against the 0.7.4 Athlete JSON serializer and player-info reader.
 // Aggressive and Defensive are opposite directions of a single tendency.
+// v0.8.0 keeps a fifth raw value ("4") even when set to 100, but the native
+// profile still omits it. Preserve it without offering an unverified trait.
 const TRAITS: [TraitSlot; 5] = [
     TraitSlot {
         key: "trait.aggressive_play",
@@ -58,7 +60,7 @@ const TRAITS: [TraitSlot; 5] = [
     },
 ];
 
-const PLAYER_STATS: &[&str] = &[
+pub(crate) const PLAYER_STATS: &[&str] = &[
     "last_hit",
     "skill_avoid",
     "skill_hit",
@@ -72,7 +74,7 @@ const PLAYER_STATS: &[&str] = &[
     "aggressive",
     "ego",
 ];
-const POSITIONS: &[&str] = &["top", "jungle", "mid", "bottom", "support"];
+pub(crate) const POSITIONS: &[&str] = &["top", "jungle", "mid", "bottom", "support"];
 const HIDDEN_STATS: &[&str] = &[
     "potential",
     "stamina_recovery_min",
@@ -96,24 +98,15 @@ const MANAGEMENT_STATS: &[&str] = &[
     "fan_expectation",
     "fan_satisfaction",
 ];
-const STAFF_STATS: &[&str] = &[
-    "banpick",
-    "strategy",
-    "negotiation",
-    "judge_ability",
-    "judge_potential",
-    "feedback",
-    "power_analysis",
-    "control_coaching",
-    "judgment_coaching",
-    "mental_coaching",
-];
+const STAFF_STATS: &[&str] = &crate::staff::SKILLS;
 
 #[derive(Clone, Copy)]
 enum ValueRule {
     Integer(i64, i64),
     Money(i64),
     OptionalBonus,
+    LeagueRank,
+    MatchId,
     Choice(&'static [&'static str]),
     Communication,
     Name,
@@ -178,7 +171,7 @@ fn team_id(contract: &Value) -> Option<RecordId> {
     usize::try_from(contract.get("team_id")?.as_u64()?).ok()
 }
 
-fn display_name(raw: Option<String>, id: RecordId) -> String {
+pub(crate) fn display_name(raw: Option<String>, id: RecordId) -> String {
     raw.filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| format!("#{id}"))
 }
@@ -188,8 +181,10 @@ fn team_display_name(ctx: &StableServerCtx<'_>, id: RecordId) -> String {
 }
 
 pub fn player_contract(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Value, String> {
-    decode(ctx.record_get_json(RecordKindV1::Athlete, id, "contract"))
-        .ok_or_else(|| "record_unavailable".to_owned())
+    // Recheck on Apply even if the contract still looks exactly like a free agent.
+    let contract = available_player(ctx, id)?.contract;
+    if contract.is_null() { return Err("record_unavailable".into()); }
+    Ok(contract)
 }
 
 pub fn signed_wage(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Option<Field>, String> {
@@ -197,7 +192,9 @@ pub fn signed_wage(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Option<Fie
 }
 
 pub(crate) fn signed_wage_and_team(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<Option<(RecordId, Field)>, String> {
-    let contract = player_contract(ctx, id)?;
+    // Payroll scans only need the contract. A retired free agent has no wage.
+    let contract = decode(ctx.record_get_json(RecordKindV1::Athlete, id, "contract"))
+        .ok_or_else(|| "record_unavailable".to_owned())?;
     let Some(team) = signed_contract(&contract).and_then(team_id) else {
         if contract
             .get("FreeAgent")
@@ -223,19 +220,66 @@ pub(crate) fn signed_wage_and_team(ctx: &StableServerCtx<'_>, id: RecordId) -> R
         .ok_or_else(|| "field_unavailable".to_owned())
 }
 
+// The host serializes an athlete to serve each path. Read one snapshot and
+// discard large unused fields (history, champion mastery, etc.) while decoding.
+#[derive(serde::Deserialize)]
+struct BrowseRow {
+    name: String,
+    #[serde(default)]
+    age: Option<i64>,
+    #[serde(default)]
+    hidden: Value,
+    #[serde(default)]
+    stat: Value,
+    #[serde(default)]
+    contract: Value,
+    #[serde(default)]
+    retirement: Value,
+}
+
+// Retired athletes remain in the host's athlete table with FreeAgent contracts.
+// Their subsequent staff careers are separate records, even when IDs coincide.
+fn retired(athlete: bool, retirement: &Value) -> bool {
+    athlete && retirement.as_str() == Some("Retired")
+}
+
+fn available_player(ctx: &StableServerCtx<'_>, id: RecordId) -> Result<BrowseRow, String> {
+    browse_row(ctx, RecordKindV1::Athlete, id).ok_or_else(|| "record_unavailable".into())
+}
+
+fn browse_row(ctx: &StableServerCtx<'_>, kind: RecordKindV1, id: RecordId) -> Option<BrowseRow> {
+    let athlete = kind == RecordKindV1::Athlete;
+    let team = kind == RecordKindV1::Team;
+    // Teams can contain a large news archive. Only their name is needed here.
+    if !team {
+        if let Some(row) = ctx.record_get_json(kind, id, "")
+            .and_then(|raw| serde_json::from_str::<BrowseRow>(&raw).ok())
+        {
+            return (!retired(athlete, &row.retirement)).then_some(row);
+        }
+    }
+    // Keep supporting hosts that provide individual paths but no root document.
+    let read = |path| decode(ctx.record_get_json(kind, id, path)).unwrap_or_default();
+    let retirement = if athlete { read("retirement") } else { Value::Null };
+    if retired(athlete, &retirement) { return None; }
+    Some(BrowseRow {
+        retirement,
+        name: ctx.record_get_string(kind, id, "name")?,
+        age: if team { None } else { get_i64(ctx, kind, id, "age") },
+        hidden: if athlete { serde_json::json!({"potential": read("hidden.potential")}) } else { Value::Null },
+        stat: if athlete { read("stat") } else { Value::Null },
+        contract: if team { Value::Null } else { read("contract") },
+    })
+}
+
 pub fn list(ctx: &StableServerCtx<'_>, kind: RecordKind) -> Result<Vec<RecordSummary>, String> {
     let mut teams = BTreeMap::new();
     let mut leagues = BTreeMap::new();
     let mut records = Vec::new();
     let stable_kind = game_kind(kind);
     for id in ctx.record_ids(stable_kind) {
-        let Some(name) = ctx.record_get_string(stable_kind, id, "name") else {
-            continue;
-        };
-        let contract = if kind == RecordKind::Team { None } else {
-            decode(ctx.record_get_json(stable_kind, id, "contract"))
-        };
-        let signed = contract.as_ref().and_then(signed_contract);
+        let Some(row) = browse_row(ctx, stable_kind, id) else { continue };
+        let signed = signed_contract(&row.contract);
         let team_id = signed.and_then(team_id);
         let subtitle = team_id.map(|id| {
             teams.entry(id).or_insert_with(|| team_display_name(ctx, id)).clone()
@@ -243,27 +287,24 @@ pub fn list(ctx: &StableServerCtx<'_>, kind: RecordKind) -> Result<Vec<RecordSum
         let region_id = team_id.or((kind == RecordKind::Team).then_some(id)).and_then(|team| {
             *leagues.entry(team).or_insert_with(|| team_region(ctx, team))
         });
-        let stat = if kind == RecordKind::Athlete {
-            decode(ctx.record_get_json(stable_kind, id, "stat"))
-        } else { None };
         let mut summary = RecordSummary {
             kind,
             id,
-            name: display_name(Some(name), id),
+            name: display_name(Some(row.name), id),
             subtitle,
             team_id,
             region_id,
-            age: (kind != RecordKind::Team).then(|| get_i64(ctx, stable_kind, id, "age")).flatten(),
+            age: row.age,
             rating: None,
             potential: (kind == RecordKind::Athlete)
-                .then(|| get_i64(ctx, stable_kind, id, "hidden.potential")).flatten(),
+                .then(|| row.hidden.get("potential")?.as_i64()).flatten(),
             salary: signed.and_then(|value| value.get("weekly_salary")).and_then(Value::as_f64),
             contract_end: signed.and_then(|value| value.get("end_date")).and_then(Value::as_str).map(str::to_owned),
             positions: Vec::new(),
-            free_agent: contract.as_ref().is_some_and(|value| value.get("FreeAgent").is_some()),
+            free_agent: row.contract.get("FreeAgent").is_some(),
         };
-        if let Some(stat) = stat.as_ref() {
-            summarize_stats(&mut summary, stat);
+        if kind == RecordKind::Athlete {
+            summarize_stats(&mut summary, &row.stat);
         }
         records.push(summary);
     }
@@ -275,7 +316,7 @@ fn get_i64(ctx: &StableServerCtx<'_>, kind: RecordKindV1, id: RecordId, path: &s
     decode(ctx.record_get_json(kind, id, path))?.as_i64()
 }
 
-fn team_region(ctx: &StableServerCtx<'_>, team: RecordId) -> Option<RecordId> {
+pub(crate) fn team_region(ctx: &StableServerCtx<'_>, team: RecordId) -> Option<RecordId> {
     let league = get_i64(ctx, RecordKindV1::Team, team, "league_id")?.try_into().ok()?;
     get_i64(ctx, RecordKindV1::League, league, "region_id")?.try_into().ok()
 }
@@ -306,7 +347,7 @@ fn summarize_stats(summary: &mut RecordSummary, stat: &Value) {
     summary.positions = positions.into_iter().map(|(name, _)| (*name).to_owned()).collect();
 }
 
-fn read_document(
+pub(crate) fn read_document(
     ctx: &StableServerCtx<'_>,
     kind: RecordKind,
     id: RecordId,
@@ -316,7 +357,33 @@ fn read_document(
     if !document.is_object() {
         return Err("unsupported_record_shape".into());
     }
+    // Some older hosts omit the embedded ID. An explicit contradiction must
+    // never let a different athlete supply a preview, profile or write target.
+    if kind == RecordKind::Athlete
+        && document.get("id").is_some_and(|v| v.as_u64() != Some(id as u64))
+    {
+        return Err("record_unavailable".into());
+    }
+    if retired(kind == RecordKind::Athlete, &document["retirement"]) {
+        return Err("record_unavailable".into());
+    }
     Ok(document)
+}
+
+// Display only. A contract end, age or a news item is not a retirement decision.
+pub(crate) fn retirement_year(kind: RecordKind, document: &Value) -> Option<u16> {
+    if kind != RecordKind::Athlete {
+        return None;
+    }
+    decided_year(&document["retirement"])
+}
+
+pub(crate) fn decided_year(retirement: &Value) -> Option<u16> {
+    if retirement.as_object()?.len() != 1 {
+        return None;
+    }
+    let year = retirement["Decided"]["retire_after_year"].as_u64()?;
+    u16::try_from(year).ok().filter(|year| (1000..=9999).contains(year))
 }
 
 pub fn detail(
@@ -370,6 +437,7 @@ pub fn detail_for_edits(
         fields.extend(communication::fields(&document, metadata, regions));
     }
     Ok(RecordDetail {
+        retirement_year: retirement_year(kind, &document),
         summary,
         fields,
         communication,
@@ -378,8 +446,7 @@ pub fn detail_for_edits(
 
 pub fn batch_fields(ctx: &StableServerCtx<'_>, kind: RecordKind, id: RecordId, section: Section) -> Result<Vec<Field>, String> {
     let fields = if kind == RecordKind::Athlete && section == Section::Stats {
-        let stat = decode(ctx.record_get_json(RecordKindV1::Athlete, id, "stat"))
-            .ok_or("record_unavailable")?;
+        let stat = available_player(ctx, id)?.stat;
         let mut fields = Vec::new();
         for name in PLAYER_STATS {
             push_field(&mut fields, &stat, Section::Stats, &format!("stat.{name}"), name, ValueRule::Integer(0, 100));
@@ -442,6 +509,26 @@ fn push_field(
         path: path.to_owned(),
         rule,
     });
+}
+
+// Only expose supported terms and verified integer fields for the selected player. Keep all
+// paths, ranges and availability decisions in the same registry as Players.
+pub(crate) fn roster_fields(doc: &Value) -> Vec<Field> {
+    collect_fields(RecordKind::Athlete, doc).into_iter().map(|r| r.field)
+        .filter(|f| f.editable && match f.section {
+            Section::Traits | Section::Hidden | Section::Positions =>
+                f.value.as_i64().is_some_and(|v| f.min <= Some(v) && Some(v) <= f.max),
+            Section::Contracts => economy::BonusClause::for_key(&f.key).is_some() || matches!(f.key.as_str(), "contract.squad_status" | WAGE_KEY | "contract.start_date" | "contract.end_date" | "contract.transfer_fee"),
+            _ => false,
+        })
+        .collect()
+}
+
+pub(crate) fn explicit_zero(ctx: &StableServerCtx<'_>, edit: &Edit) -> Result<bool, String> {
+    if edit.kind != RecordKind::Athlete || edit.before.as_i64() != Some(0) { return Ok(false); }
+    let Some(slot) = trait_slot(&edit.key) else { return Ok(false) };
+    let doc = read_document(ctx, edit.kind, edit.id)?;
+    Ok(trait_map(&doc).ok_or("unsupported_record_shape")?.contains_key(slot.map_key))
 }
 
 fn collect_fields(kind: RecordKind, document: &Value) -> Vec<RecordField> {
@@ -513,13 +600,20 @@ fn collect_fields(kind: RecordKind, document: &Value) -> Vec<RecordField> {
             if let Some(champions) = at(document, "champion_proficiency").and_then(Value::as_object)
             {
                 for key in champions.keys().filter(|key| valid_key(key)) {
+                    // One bound for the profile, field editor and every batch path.
+                    let entry = &champions[key];
+                    let floor = entry.get("floor").map_or(Some(0), Value::as_i64);
+                    let rule = match floor {
+                        Some(n @ 0..=1000) if entry["value"].as_i64().is_some_and(|v| (n..=1000).contains(&v)) => ValueRule::Integer(n, 1000),
+                        _ => ValueRule::ReadOnly,
+                    };
                     push_field(
                         &mut fields,
                         document,
                         Section::Mastery,
                         &format!("mastery.{key}"),
                         &format!("champion_proficiency.{key}.value"),
-                        ValueRule::Integer(0, 1000),
+                        rule,
                     );
                 }
             }
@@ -570,14 +664,16 @@ fn collect_fields(kind: RecordKind, document: &Value) -> Vec<RecordField> {
                 "fan_count",
                 ValueRule::Integer(0, MAX_FANS),
             );
-            push_field(
-                &mut fields,
-                document,
-                Section::Team,
-                "team.sponsor_score",
-                "sponsor_score",
-                ValueRule::Integer(0, MAX_FANS),
-            );
+            // The sponsor panel derives this score from fans, division and season results.
+            // It is neither a balance nor a writable fan count. Do not synthesize an alias.
+            if document.get("sponsor_grade").and_then(Value::as_str).is_some_and(|v| !v.is_empty()) {
+                push_field(&mut fields, document, Section::Team, "team.sponsor_grade",
+                    "sponsor_grade", ValueRule::ReadOnly);
+            }
+            if document.get("sponsor_grade_score").is_some_and(Value::is_u64) {
+                push_field(&mut fields, document, Section::Team, "team.sponsor_grade_score",
+                    "sponsor_grade_score", ValueRule::ReadOnly);
+            }
             for (key, path) in [("stadium_capacity", "stadium.capacity"), ("stadium_name", "stadium.name")]
             {
                 push_field(&mut fields, document, Section::Team, &format!("team.{key}"), path, ValueRule::ReadOnly);
@@ -697,8 +793,10 @@ fn contract_fields(fields: &mut Vec<RecordField>, kind: RecordKind, document: &V
         if let Some(incentives) = signed.get("incentives").and_then(Value::as_array) {
             for &clause in economy::BONUS_CLAUSES {
                 let Ok(value) = clause.field_value(incentives) else { continue; };
-                let (min, max, editable) = if clause.is_rank() {
-                    (1, 10, value.as_u64().is_some_and(|rank| (1..=10).contains(&rank)))
+                let (min, max, editable) = if clause.key==crate::fixtures::ID {
+                    (0,i64::from(u32::MAX),value.is_null() || value.as_u64().is_some_and(|id|id<=u32::MAX as u64))
+                } else if clause.is_rank() {
+                    (1, 10, value.is_null() || value.as_u64().is_some_and(|rank| (1..=10).contains(&rank)))
                 } else {
                     (0, MAX_MONEY, value.is_null() || value.as_f64().is_some_and(|bonus| (0.0..=MAX_MONEY as f64).contains(&bonus)))
                 };
@@ -708,7 +806,7 @@ fn contract_fields(fields: &mut Vec<RecordField>, kind: RecordKind, document: &V
                         section: Section::Contracts, value, min: Some(min), max: Some(max), editable,
                     },
                     path: format!("{path}.incentives"),
-                    rule: if clause.is_rank() { ValueRule::Integer(min, max) } else { ValueRule::OptionalBonus },
+                    rule: if clause.key==crate::fixtures::ID {ValueRule::MatchId} else if clause.is_rank() { ValueRule::LeagueRank } else { ValueRule::OptionalBonus },
                 });
             }
         }
@@ -755,6 +853,10 @@ fn replacement(field: &Field, rule: ValueRule, value: &Value) -> Result<Value, S
                     .ok_or_else(invalid)
             }
         }
+        ValueRule::LeagueRank if value.is_null() => Ok(Value::Null),
+        ValueRule::LeagueRank => value.as_u64().filter(|n| (1..=10).contains(n)).map(Value::from).ok_or_else(invalid),
+        ValueRule::MatchId if value.is_null() => Ok(Value::Null),
+        ValueRule::MatchId => value.as_u64().filter(|id| *id<=u32::MAX as u64).map(Value::from).ok_or_else(invalid),
         ValueRule::OptionalBonus if value.is_null() => Ok(Value::Null),
         ValueRule::OptionalBonus => value.as_f64()
             .filter(|value| (0.0..=MAX_MONEY as f64).contains(value))
@@ -826,6 +928,8 @@ pub fn preview_value(field: &Field, edit: &Edit) -> Result<Value, String> {
         | "team.transfer_budget"
         | "team.salary_budget"
         | "team.scout_budget" => ValueRule::Money(field.min.unwrap_or(0)),
+        economy::RANK => ValueRule::LeagueRank,
+        crate::fixtures::ID => ValueRule::MatchId,
         key if economy::BonusClause::for_key(key).is_some_and(|clause| !clause.is_rank()) => {
             ValueRule::OptionalBonus
         }
@@ -871,6 +975,16 @@ pub fn prepare_contract_batch(ctx: &StableServerCtx<'_>, edits: &[Edit]) -> Resu
 fn prepare_contract_batch_from(document: &Value, edits: &[Edit]) -> Result<(Value, Value), String> {
     let first = edits.first().ok_or("field_unavailable")?;
     let before = document.get("contract").ok_or("unsupported_contract_shape")?;
+    // Adding or clearing a rank bonus changes two fields. The host must see
+    // both in Review. A null rank alone must never delete a live obligation.
+    let bonus = edits.iter().find(|e| e.key == economy::LEAGUE);
+    let rank = edits.iter().find(|e| e.key == economy::RANK);
+    let boundary = |e: &Edit| e.before.is_null() || e.after.is_null();
+    if (bonus.is_some_and(boundary) || rank.is_some_and(boundary))
+        && !bonus.zip(rank).is_some_and(|(b,r)| b.before.is_null()==r.before.is_null()
+            && b.after.is_null()==r.after.is_null() && b.before.is_null()!=b.after.is_null()) {
+        return Err("contract_bonus_remove_conflict".into());
+    }
     let mut after = before.clone();
     let signed = after.get_mut("InContract").ok_or("unsupported_contract_shape")?;
     let mut fields = Vec::new();
@@ -891,6 +1005,13 @@ fn prepare_contract_batch_from(document: &Value, edits: &[Edit]) -> Result<(Valu
             let property = edit.key.strip_prefix("contract.").ok_or("field_unavailable")?;
             *signed.get_mut(property).ok_or("field_unavailable")? = value;
             changes_dates |= matches!(property, "start_date" | "end_date");
+        }
+    }
+    if crate::fixtures::touched(edits) {
+        let terms=signed["incentives"].as_array().ok_or("unsupported_contract_bonus")?;
+        for k in [crate::fixtures::ID,crate::fixtures::AMOUNT] {
+            let actual=economy::BonusClause::for_key(k).ok_or("field_unavailable")?.field_value(terms)?;
+            if edits.iter().any(|e| e.key==k && e.after!=actual){return Err("fx_choose".into());}
         }
     }
     if changes_dates {
@@ -976,6 +1097,36 @@ fn validate_contract_order(start: &Value, end: &Value) -> Result<(), String> {
     }
 }
 
+// Removing roles and widening a range first keeps every intermediate game state
+// valid. The inverse sequence used by undo and rollback is then safe as well.
+pub(crate) fn write_order(edit: &Edit) -> u8 {
+    if is_contract_edit(edit) { return 0; }
+    if edit.kind != RecordKind::Athlete { return 3; }
+    if edit.key.starts_with("position.") {
+        return if edit.after.as_i64() == Some(0) { 1 } else { 2 };
+    }
+    if let Some(lower) = match edit.key.as_str() {
+        "hidden.stamina_recovery_min" | "hidden.stamina_cost_per_set_min" => Some(true),
+        "hidden.stamina_recovery_max" | "hidden.stamina_cost_per_set_max" => Some(false),
+        _ => None,
+    } {
+        return if (edit.after.as_i64() < edit.before.as_i64()) == lower { 1 } else { 2 };
+    }
+    3
+}
+
+pub(crate) fn validate_related(ctx: &StableServerCtx<'_>, batch: &[Edit]) -> Result<(),String> {
+    let mut values = batch.iter().filter(|e| matches!(write_order(e), 1 | 2)).peekable();
+    let Some(first) = values.peek() else { return Ok(()) };
+    let mut doc = read_document(ctx, first.kind, first.id)?;
+    for edit in values {
+        let (field, value) = prepare_edit(&doc, edit)?;
+        let (group, property) = field.path.split_once('.').ok_or("field_unavailable")?;
+        *doc.get_mut(group).and_then(|v| v.get_mut(property)).ok_or("field_unavailable")? = value;
+    }
+    Ok(())
+}
+
 pub fn validate_edit(ctx: &StableServerCtx<'_>, edit: &Edit) -> Result<(), String> {
     let document = read_document(ctx, edit.kind, edit.id)?;
     if let Some(region) = communication::region_for_key(&edit.key) {
@@ -996,8 +1147,8 @@ pub fn is_attribute_batch(edits: &[Edit]) -> bool {
 
 pub fn prepare_attribute_batch(ctx: &StableServerCtx<'_>, edits: &[Edit]) -> Result<(Value, Value), String> {
     let first = &edits[0];
-    let before = decode(ctx.record_get_json(RecordKindV1::Athlete, first.id, "stat"))
-        .filter(Value::is_object).ok_or("unsupported_record_shape")?;
+    let before = available_player(ctx, first.id)?.stat;
+    if !before.is_object() { return Err("unsupported_record_shape".into()); }
     let mut after = before.clone();
     for edit in edits {
         let name = edit.key.strip_prefix("stat.").ok_or("field_unavailable")?;
@@ -1032,6 +1183,10 @@ fn prepare_communication(ctx: &StableServerCtx<'_>, document: &Value, edit: &Edi
 }
 
 pub fn write_edit(ctx: &mut StableServerCtx<'_>, edit: &Edit) -> Result<(), String> {
+    write_restoring(ctx, edit, false)
+}
+
+pub(crate) fn write_restoring(ctx: &mut StableServerCtx<'_>, edit: &Edit, explicit_zero: bool) -> Result<(), String> {
     let document = read_document(ctx, edit.kind, edit.id)?;
     if let Some(region) = communication::region_for_key(&edit.key) {
         let (before, after) = prepare_communication(ctx, &document, edit, region)?;
@@ -1046,28 +1201,49 @@ pub fn write_edit(ctx: &mut StableServerCtx<'_>, edit: &Edit) -> Result<(), Stri
         return Ok(());
     }
     let (before, replacement) = if let Some(slot) = trait_slot(&record.field.key) {
-        prepare_trait_map_write(&document, slot, &replacement)?
+        let (before, mut next) = prepare_trait_map_write(&document, slot, &replacement)?;
+        if explicit_zero && replacement.as_i64() == Some(0) {
+            next[slot.map_key] = Value::from(0);
+        }
+        (before, next)
     } else {
         (record.field.value, replacement)
     };
     write_checked(ctx, edit, &record.path, &before, &replacement)
 }
 
-fn write_checked(ctx: &mut StableServerCtx<'_>, edit: &Edit, path: &str, before: &Value, replacement: &Value)
+pub(crate) fn write_checked(ctx: &mut StableServerCtx<'_>, edit: &Edit, path: &str, before: &Value, replacement: &Value)
     -> Result<(), String>
 {
     let kind = game_kind(edit.kind);
-    if !ctx.record_set_json(kind, edit.id, path, &replacement.to_string()) {
-        return Err("game_rejected_edit".into());
+    // Recheck the exact write unit even for a lineup or whole-map replacement.
+    let matches = |ctx: &StableServerCtx<'_>, expected: &Value| {
+        decode(ctx.record_get_json(kind, edit.id, path))
+            .is_some_and(|current| values_equal(&current, expected))
+    };
+    if !matches(ctx, before) {
+        return Err("edit_no_longer_current".into());
     }
+    // Check both directions before touching a contract or club account. A failed operation
+    // must be able to write the original numbers just as precisely.
+    let payload = |value:&Value| if path=="contract" || path.starts_with("contract.")
+        || (edit.kind==RecordKind::Team && crate::club::KEYS.contains(&edit.key.as_str())) {
+        crate::contract_wire::encode(value)
+    } else { Ok(value.to_string()) };
+    let original=payload(before)?;
+    let next=payload(replacement)?;
+    let accepted = ctx.record_set_json(kind, edit.id, path, &next);
     let readback = decode(ctx.record_get_json(kind, edit.id, path));
-    if readback.is_some_and(|value| values_equal(&value, replacement)) {
+    if accepted && readback.as_ref().is_some_and(|value| values_equal(value, replacement)) {
         return Ok(());
     }
-    if ctx.record_set_json(kind, edit.id, path, &before.to_string())
-        && decode(ctx.record_get_json(kind, edit.id, path))
-            .is_some_and(|restored| values_equal(&restored, before))
-    {
+    if readback.as_ref().is_some_and(|value| values_equal(value, before)) {
+        return Err(if accepted { "readback_mismatch_restored" } else { "game_rejected_edit" }.into());
+    }
+    // A host can report a failure after touching the record. Confirm restoration
+    // by reading it back, even when the restore call reports failure as well.
+    let _ = ctx.record_set_json(kind, edit.id, path, &original);
+    if matches(ctx, before) {
         Err("readback_mismatch_restored".into())
     } else {
         Err("readback_mismatch_restore_failed".into())
@@ -1123,6 +1299,19 @@ mod tests {
         assert!(
             collect_fields(RecordKind::Athlete, &json!({ "trait_values": {"0": "45"} })).is_empty()
         );
+    }
+
+    #[test]
+    fn v080_preserves_unverified_trait_when_toggling_jungle_invading() {
+        let mut raw = json!({"trait_values":{"0":37,"1":0,"2":28,"3":12,"4":100}});
+        let slot = trait_slot("trait.jungle_invade").unwrap();
+        assert!(trait_slot("trait.lane_ambush").is_none());
+        assert!(TRAITS.iter().all(|slot| slot.map_key != "4"));
+        for points in [50, 49] {
+            let (_, updated) = prepare_trait_map_write(&raw, slot, &json!(points)).unwrap();
+            assert_eq!(updated, json!({"0":37,"1":0,"2":28,"3":points,"4":100}));
+            raw["trait_values"] = updated;
+        }
     }
 
     #[test]

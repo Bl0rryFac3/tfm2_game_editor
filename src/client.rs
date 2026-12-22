@@ -3,7 +3,7 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use mod_api_stable::{ClientSceneKindV1, StableClient, StableExtension, UiEventKindV1};
+use mod_api_stable::{ClientSceneKindV1, StableClient, StableExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -12,21 +12,20 @@ use crate::performance::{self, PresetField, PresetState, PresetStatus};
 use crate::protocol::{
     encode_request, BrowseFilters, BrowseSort, Change, Edit, EditScope, Field, RecordDetail,
     RecordId, RecordKind, RecordSummary, Request, Response, Section, SectionBatchAction, COMMAND,
-    EVENT, PAGE_SIZE, PREVIEW_PAGE_SIZE,
+    EVENT, PREVIEW_PAGE_SIZE,
 };
 use crate::records::TRAIT_ACTIVATION_VALUE;
 
+#[path = "roster_view.rs"]
+mod roster_view;
+
 const CAREER_ROOT: &str = "main";
-const SHELL: &str = "main.tfm2_game_editor";
-const PANEL: &str = "main.tfm2_game_editor.panel";
 const LAUNCHER: &str = "main.tfm2_game_editor_open";
 const LAUNCHER_CAPTION: &str = "main.tfm2_game_editor_open.caption";
-const FIELD_ROWS: usize = 12;
-const SECTION_TABS: usize = ATHLETE_SECTIONS.len();
+const FIELD_ROWS: usize = 9;
 const REQUEST_TIMEOUT_US: u64 = 10_000_000;
 const LOCALE_ASSET: &str = "#asset/game_editor/text/locale?active";
 const EDITOR_FONT: &str = "asset/game_editor/font/all_regular";
-const SUMMARY_SECTIONS: [Section; 3] = [Section::Positions, Section::Languages, Section::Contracts];
 const WORKSPACE_SAVE_KEY: &str = "editor_workspace_v1";
 const WORKSPACE_MAX_BYTES: usize = 128 * 1024;
 const MAX_SAVED_LISTS: usize = 32;
@@ -38,11 +37,6 @@ const COMPARISON_COLUMNS: [(&str, usize, Option<BrowseSort>); 7] = [
     ("sort_potential", 67, Some(BrowseSort::Potential)),
     ("comparison_wage", 86, Some(BrowseSort::Salary)),
     ("comparison_end", 87, Some(BrowseSort::ContractEnd)),
-];
-const EDIT_INPUTS: &[&str] = &[
-    "query", "filter_team", "filter_region", "filter_age_min", "filter_age_max",
-    "filter_potential_min", "filter_potential_max", "tag_input", "list_name",
-    "value", "batch_value", "transfer_fee", "minimum", "maximum",
 ];
 const ATHLETE_SECTIONS: &[Section] = &[
     Section::Stats,
@@ -58,38 +52,20 @@ const STAFF_SECTIONS: &[Section] = &[Section::Staff, Section::Contracts];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
-    Close,
-    Route(Area),
-    Kind(RecordKind),
-    Filters,
-    ApplyFilters,
-    ResetFilters,
+    Roster(roster_view::Input),
     Sort,
-    SortBy(BrowseSort),
-    Resize,
     SelectPage,
-    PositionFilter,
-    FreeAgentsFilter,
     Scope,
     MaxAll,
     SetAll,
     AdjustAll,
-    SaveSigningPolicy,
-    ClearSigningPolicy,
     ToggleColumn(usize),
     ResetColumns,
-    BrowseRosterTeams,
     ResetScope,
-    UseRosterFilter,
-    ChangeTransferSource,
+    Offer(crate::protocol::OfferAction),
     PerformancePreview,
     PerformanceApply,
-    Search,
-    Refresh,
     Page(bool),
-    Record(usize),
-    Select(usize),
-    ClearSelection,
     Section(usize),
     FieldPage(bool),
     Field(usize),
@@ -101,19 +77,14 @@ enum Action {
     MasterySubset,
     MasteryCheck(usize),
     MasteryClearChecks,
-    Comparison,
     CycleSavedList,
-    SaveList,
-    UseList,
-    ClearListFilter,
-    DeleteList,
-    SaveTag,
-    ClearTag,
     NextFieldChoice,
     Preview,
     BulkPreview,
+    Release,
     Transfer,
     ReviewPage(bool),
+    ReviewAck,
     Cancel,
     Apply,
     Undo,
@@ -128,35 +99,6 @@ enum Area {
     Staff,
     Teams,
     Transfers,
-    Economy,
-    Performance,
-}
-
-const AREAS: [Area; 7] = [
-    Area::Search, Area::Players, Area::Staff, Area::Teams, Area::Transfers,
-    Area::Economy, Area::Performance,
-];
-
-impl Area {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Search => "nav_search",
-            Self::Players => "players",
-            Self::Staff => "staff",
-            Self::Teams => "teams",
-            Self::Transfers => "transfers",
-            Self::Economy => "economy",
-            Self::Performance => "performance",
-        }
-    }
-
-    fn records(self) -> bool {
-        matches!(self, Self::Search | Self::Players | Self::Staff | Self::Teams)
-    }
-
-    fn browse(self) -> bool {
-        self.records() || self == Self::Transfers
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,7 +107,6 @@ enum ScopeChoice {
     Current,
     Selected,
     Roster,
-    Career,
 }
 
 impl ScopeChoice {
@@ -174,7 +115,6 @@ impl ScopeChoice {
             Self::Current => "scope_this",
             Self::Selected => "scope_selected",
             Self::Roster => "scope_roster",
-            Self::Career => "scope_career",
         }
     }
 }
@@ -201,6 +141,9 @@ impl MasterySubset {
 
 #[derive(Default)]
 struct Browser {
+    // Absolute row cursor survives switches between 12-row scouting and a
+    // variable-height results page. Never use it as an edit target.
+    anchor: Option<usize>,
     query: String,
     page: usize,
     pages: usize,
@@ -221,8 +164,53 @@ struct Browser {
     active_saved_list: Option<String>,
 }
 
+impl Browser {
+    // Checked IDs and staged edits can span pages. The editable detail belongs
+    // to a visible row, so a new result page must not leave a hidden target.
+    fn reconcile_detail(&mut self) -> bool {
+        let Some(detail) = &self.detail else {
+            return false;
+        };
+        let current = &detail.summary;
+        if self
+            .records
+            .iter()
+            .any(|row| row.kind == current.kind && row.id == current.id)
+        {
+            return false;
+        }
+        self.clear_detail();
+        true
+    }
+
+    fn no_matches(&self) -> bool {
+        self.loaded && self.total == 0 && self.records.is_empty()
+    }
+
+    fn clear_empty_query(&mut self) -> bool {
+        if !self.no_matches() || self.query.is_empty() {
+            return false;
+        }
+        // Keep the roster, saved list, tags and edit scope intact.
+        self.query.clear();
+        true
+    }
+
+    fn clear_detail(&mut self) {
+        self.detail = None;
+        self.active_field = None;
+        self.field_page = 0;
+        self.checked_mastery.clear();
+        if self.mastery_subset == MasterySubset::Checked {
+            self.mastery_subset = MasterySubset::All;
+        }
+    }
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 struct EditorWorkspace {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    attribute_presets: BTreeMap<String, crate::bulk::Recipe>,
     #[serde(default)]
     compact: Option<bool>,
     #[serde(default)]
@@ -236,7 +224,9 @@ struct EditorWorkspace {
 impl EditorWorkspace {
     fn load(ctx: &StableClient<'_>) -> Option<Self> {
         match ctx.save_get_bytes(WORKSPACE_SAVE_KEY) {
-            Some(bytes) if bytes.len() <= WORKSPACE_MAX_BYTES => serde_json::from_slice(&bytes).ok(),
+            Some(bytes) if bytes.len() <= WORKSPACE_MAX_BYTES => {
+                serde_json::from_slice(&bytes).ok()
+            }
             Some(_) => None,
             None if !ctx.save_contains_key(WORKSPACE_SAVE_KEY) => Some(Self::default()),
             None => None,
@@ -245,13 +235,17 @@ impl EditorWorkspace {
 
     fn tagged_ids(&self, query: &str) -> BTreeSet<RecordId> {
         let query = query.trim().to_lowercase();
-        self.tags.iter().filter_map(|(&id, tag)| {
-            tag.to_lowercase().contains(&query).then_some(id)
-        }).collect()
+        self.tags
+            .iter()
+            .filter_map(|(&id, tag)| tag.to_lowercase().contains(&query).then_some(id))
+            .collect()
     }
 }
 
+#[derive(Clone, PartialEq)]
 struct Draft {
+    // Presentation only. Server requests and Undo still use typed IDs and field keys.
+    name_at_stage: String,
     edit: Edit,
     section: Section,
     team: Option<RecordId>,
@@ -259,18 +253,52 @@ struct Draft {
 
 impl Draft {
     fn in_scope(&self, kind: RecordKind, section: Section, scope: &EditScope) -> bool {
-        self.edit.kind == kind && self.section == section && match scope {
-            EditScope::Ids(ids) => ids.contains(&self.edit.id),
-            EditScope::Roster(team) => self.team == Some(*team),
-        }
+        self.edit.kind == kind
+            && self.section == section
+            && match scope {
+                EditScope::Ids(ids) => ids.contains(&self.edit.id),
+                EditScope::Roster(team) => self.team == Some(*team),
+            }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditOutcome {
+    Applied(usize),
+    Undone(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PendingKind {
+    OfficeRead(crate::protocol::Subject),
+    OfficePreview,
+    OfficeNext(u64, usize),
+    OfficeWrite(crate::protocol::Subject, Option<u64>, usize, usize),
+    Group(Option<&'static str>),
+    GroupPreview,
+    GroupNext(u64, usize),
+    GroupWrite(Option<u64>, usize),
+    StaffCard(crate::staff::Selection),
+    StaffDestinations(usize),
+    StaffPreview(usize),
+    StaffWrite(usize, Option<u64>, usize, &'static str),
+    Club(usize),
+    ClubPreview(usize),
+    ClubWrite(usize, Option<u64>, usize),
+    Roster(Option<usize>),
+    Support(usize, bool),
+    Archive(usize),
+    Fixtures(usize),
+    RosterClubs(usize),
+    RosterPreview,
+    RosterMove(usize),
+    RosterNext(u64, usize),
+    RosterApply(usize, u64),
+    RosterUndo(usize),
     SigningPolicy { update: bool },
+    OfferRead(usize),
     List,
-    Detail(RecordKind, RecordId, Option<usize>),
+    Detail(RecordKind, RecordId, Option<EditOutcome>),
     Preview(PreviewKind),
     PreviewPage(u64, usize, PreviewKind),
     Apply,
@@ -283,15 +311,19 @@ enum PreviewKind {
     Bulk,
     Section,
     Wages,
+    Release,
+    Offer,
     Transfer,
 }
 
 struct Pending {
+    serial: u64,
     kind: PendingKind,
     elapsed_us: u64,
 }
 
 struct Review {
+    acknowledged: bool,
     kind: PreviewKind,
     token: u64,
     changes: Vec<Change>,
@@ -301,35 +333,103 @@ struct Review {
     affected: usize,
 }
 
+impl Review {
+    fn irreversible(&self) -> bool {
+        matches!(
+            self.kind,
+            PreviewKind::Transfer | PreviewKind::Release | PreviewKind::Offer
+        )
+    }
+    fn needs_ack(&self) -> bool {
+        self.pages > 1 || self.irreversible()
+    }
+    fn last(&self) -> bool {
+        self.page + 1 == self.pages
+    }
+    fn apply_request(&self) -> Option<Request> {
+        if !self.last() {
+            return None;
+        }
+        if self.needs_ack() {
+            return self
+                .acknowledged
+                .then_some(Request::ConfirmReview { token: self.token });
+        }
+        Some(Request::Apply { token: self.token })
+    }
+
+    fn valid(&self, previous: Option<&Review>) -> bool {
+        self.token != 0
+            && self.pages == self.total.div_ceil(PREVIEW_PAGE_SIZE).max(1)
+            && self.page < self.pages
+            && self.changes.len()
+                == (self.total - self.page * PREVIEW_PAGE_SIZE).min(PREVIEW_PAGE_SIZE)
+            && previous.map_or(self.page == 0, |old| {
+                old.token == self.token
+                    && old.page.abs_diff(self.page) == 1
+                    && old.total == self.total
+                    && old.affected == self.affected
+                    && old.kind == self.kind
+            })
+    }
+}
+
+#[derive(Debug)]
+enum Receipt {
+    Applied(usize, Box<crate::protocol::WriteReport>),
+    Warning(&'static str),
+}
+
+impl PendingKind {
+    fn writing(self) -> bool {
+        matches!(
+            self,
+            Self::OfficeWrite(..)
+                | Self::Support(_, true)
+                | Self::Apply
+                | Self::Undo
+                | Self::SigningPolicy { update: true }
+                | Self::GroupWrite(..)
+                | Self::StaffWrite(..)
+                | Self::ClubWrite(..)
+                | Self::RosterMove(_)
+                | Self::RosterApply(..)
+                | Self::RosterUndo(_)
+        )
+    }
+}
+
 struct State {
+    plan: roster_view::studio::plan::Plan,
+    studio: roster_view::studio::Studio,
+    office: Option<roster_view::office::Desk>,
+    office_undo: Option<(crate::protocol::Subject, u64, usize, usize)>,
+    market: Option<roster_view::market::Desk>,
+    wage_undo: Option<(u64, usize)>,
+    scout: roster_view::scout::Scout,
+    nav: roster_view::navigation::Navigation,
+    receipt: Option<Receipt>,
+    roster: roster_view::View,
     compact: bool,
     page_size: usize,
-    panel_width: usize,
-    can_resize: bool,
-    roster_picker: bool,
     hidden_columns: BTreeSet<String>,
     in_career: bool,
     open: bool,
     dirty: bool,
-    mount_failed: bool,
     launcher_mounted: Option<bool>,
     launcher_visible: bool,
     locale: Locale,
     locale_override: Option<Locale>,
     kind: RecordKind,
     area: Area,
-    search_kind: RecordKind,
     browse: Browser,
     browser_cache: BTreeMap<(Area, RecordKind), Browser>,
     workspace: Option<EditorWorkspace>,
     workspace_generation: Option<u64>,
     selected_list: Option<String>,
-    filter_draft: Option<BrowseFilters>,
     transfer_source: Option<RecordSummary>,
     transfer_destination: Option<RecordSummary>,
-    roster_filter: Option<RecordSummary>,
     batch_scope: ScopeChoice,
-    wage_scope: ScopeChoice,
     signing_policy: Option<crate::signing_policy::SigningPolicy>,
     performance: Option<PresetStatus>,
     performance_review: bool,
@@ -345,34 +445,35 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            plan: Default::default(),
+            studio: Default::default(),
+            office: None,
+            office_undo: None,
+            market: None,
+            wage_undo: None,
+            scout: Default::default(),
+            nav: Default::default(),
+            roster: Default::default(),
             compact: false,
-            page_size: PAGE_SIZE,
-            panel_width: 1060,
-            can_resize: false,
-            roster_picker: false,
+            page_size: 12,
             hidden_columns: BTreeSet::new(),
             in_career: false,
             open: false,
             dirty: true,
-            mount_failed: false,
             launcher_mounted: None,
             launcher_visible: false,
             locale: Locale::default(),
             locale_override: None,
             kind: RecordKind::Athlete,
             area: Area::default(),
-            search_kind: RecordKind::Athlete,
             browse: Browser::default(),
             browser_cache: BTreeMap::new(),
             workspace: None,
             workspace_generation: None,
             selected_list: None,
-            filter_draft: None,
             transfer_source: None,
             transfer_destination: None,
-            roster_filter: None,
             batch_scope: ScopeChoice::Current,
-            wage_scope: ScopeChoice::Career,
             signing_policy: None,
             performance: None,
             performance_review: false,
@@ -380,6 +481,7 @@ impl Default for State {
             staged: Vec::new(),
             reviewed_drafts: BTreeSet::new(),
             review: None,
+            receipt: None,
             pending: None,
             status_key: "ready",
             status_message: String::new(),
@@ -393,19 +495,26 @@ pub struct EditorClient {
     actions: Arc<Mutex<Vec<Action>>>,
     launcher_clicked: Arc<AtomicBool>,
     new_game_rules: crate::career_rules::NewGameRules,
+    draft_favorites: crate::draft_favorites::DraftFavorites,
 }
 
 impl StableExtension for EditorClient {
     fn post_update(&self, ctx: &mut StableClient<'_>, dt_micros: u64) {
         self.new_game_rules.update(ctx);
+        self.draft_favorites.update(ctx, dt_micros);
         let Ok(mut state) = self.state.lock() else {
             return;
         };
         if !ctx.is_in_game() {
             if state.in_career {
+                if let Ok(mut actions) = self.actions.lock() {
+                    actions.clear();
+                }
+                state.close(ctx);
                 let locale_override = state.locale_override;
                 *state = State {
-                    locale_override, compact: state.compact,
+                    locale_override,
+                    compact: state.compact,
                     ..State::default()
                 };
                 self.launcher_clicked.store(false, Ordering::Relaxed);
@@ -413,18 +522,33 @@ impl StableExtension for EditorClient {
             return;
         }
         state.in_career = true;
-        if let mod_api_stable::SaveNamespaceStatus::Ready { generation, .. } = ctx.save_namespace_ready() {
+        let namespace = ctx.save_namespace_ready();
+        if let mod_api_stable::SaveNamespaceStatus::Ready { generation, .. } = namespace {
             if state.workspace_generation != Some(generation) {
-                if state.workspace_generation.is_some() {
+                if state.workspace_generation.is_some() || state.open {
+                    self.launcher_clicked.store(false, Ordering::Relaxed);
                     state.close(ctx);
-                    *state = State { in_career: true, compact: state.compact, locale_override: state.locale_override, ..State::default() };
-                    if let Ok(mut actions) = self.actions.lock() { actions.clear(); }
+                    *state = State {
+                        in_career: true,
+                        compact: state.compact,
+                        locale_override: state.locale_override,
+                        ..State::default()
+                    };
+                    if let Ok(mut actions) = self.actions.lock() {
+                        actions.clear();
+                    }
                 }
                 state.workspace = EditorWorkspace::load(ctx);
-                state.hidden_columns = state.workspace.as_ref()
+                state.hidden_columns = state
+                    .workspace
+                    .as_ref()
                     .map_or_else(BTreeSet::new, |workspace| workspace.hidden_columns.clone());
                 if !state.open {
-                    if let Some(compact) = state.workspace.as_ref().and_then(|workspace| workspace.compact) {
+                    if let Some(compact) = state
+                        .workspace
+                        .as_ref()
+                        .and_then(|workspace| workspace.compact)
+                    {
                         state.compact = compact;
                     }
                 }
@@ -433,17 +557,46 @@ impl StableExtension for EditorClient {
             }
         }
 
-        let on_career_screen = ctx.client_scene_kind() == Some(ClientSceneKindV1::Main);
-        if !on_career_screen && state.open {
-            state.close(ctx);
+        let on_career_screen = ctx.client_scene_kind() == Some(ClientSceneKindV1::Main)
+            && !matches!(namespace, mod_api_stable::SaveNamespaceStatus::Pending);
+        if !on_career_screen && state.open && !state.nav.suspended {
+            if state.locked() {
+                // Keep the draft, but revoke any outstanding approval. Only
+                // a deliberate launcher click can resume this exact career.
+                state.nav.suspended = true;
+                state.roster.conceal(ctx);
+                state.dirty = true;
+            } else {
+                state.close(ctx);
+            }
         }
 
+        // A reply can open a different draft. Its native text field still contains
+        // the previous screen until draw() below. Never import that old input.
+        let awaiting_reply = state.pending.is_some();
         if let Some(pending) = state.pending.as_mut() {
             pending.elapsed_us = pending.elapsed_us.saturating_add(dt_micros);
             for event in ctx.take_events() {
                 if event.event == EVENT {
-                    if let Ok(response) = serde_json::from_slice::<Response>(&event.payload) {
-                        state.receive(ctx, response);
+                    if let Ok(reply) =
+                        serde_json::from_slice::<crate::protocol::Reply>(&event.payload)
+                    {
+                        if state.accepts(reply.serial) {
+                            state.capture_search(ctx);
+                            if let Response::Applied { count } = &reply.response {
+                                if state.pending.as_ref().is_some_and(|p| p.kind.writing())
+                                    && *count > 0
+                                {
+                                    // Replace route ownership only on a confirmed change.
+                                    // Sending a stale or rejected write cannot consume it.
+                                    state.wage_undo = None;
+                                    state.office_undo = None;
+                                    state.receipt =
+                                        reply.report.map(|r| Receipt::Applied(*count, r));
+                                }
+                            }
+                            state.receive(ctx, reply.response);
+                        }
                     }
                 }
             }
@@ -452,8 +605,8 @@ impl StableExtension for EditorClient {
                 .as_ref()
                 .is_some_and(|pending| pending.elapsed_us >= REQUEST_TIMEOUT_US)
             {
-                state.pending = None;
-                state.status("request_timeout");
+                state.capture_search(ctx);
+                state.request_failed("request_timeout");
             }
         }
 
@@ -467,45 +620,235 @@ impl StableExtension for EditorClient {
         }
         self.mount_launcher(ctx, &mut state);
         let clicked = self.launcher_clicked.swap(false, Ordering::Relaxed);
+        if !awaiting_reply && !state.nav.suspended && state.receipt.is_none() && !state.dirty {
+            state.read_office(ctx);
+        }
         if clicked {
-            if state.open {
-                state.close(ctx);
+            if state.nav.suspended {
+                state.nav.suspended = false;
+                if let Some(r) = state.review.as_mut() {
+                    r.acknowledged = false;
+                }
+                if state.pending.is_none() && state.receipt.is_none() {
+                    state.revoke_market();
+                    state.revoke_office();
+                    state.roster.cancel_authority();
+                }
+                if let Ok(mut q) = self.actions.lock() {
+                    q.clear();
+                }
+                state.dirty = true;
+            } else if state.open {
+                if !awaiting_reply && !state.locked() {
+                    state.close(ctx);
+                }
             } else {
                 self.open(ctx, &mut state);
             }
         }
-        if !state.open {
+        if !state.open || state.nav.suspended {
             return;
         }
-        if !ctx.ui_exists(SHELL) {
-            if !self.mount(ctx, &mut state) {
-                state.open = false;
-                return;
+        state.roster.cover_hints(ctx, on_career_screen);
+        state.roster.compact = state.compact;
+        if state.roster.resized(ctx) {
+            if state.in_studio() && !state.dirty && state.pending.is_none() {
+                state.read_studio(ctx);
             }
-            ctx.ui_set_visible(SHELL, true);
-            set_input(ctx, "query", &state.browse.query);
-            state.fill_active(ctx);
-            state.fill_tag(ctx);
+            if state.market.is_some() && state.pending.is_none() && !state.dirty {
+                state.market_read(ctx);
+            }
+            if state.scouting() && !state.dirty {
+                if state.pending.is_some() {
+                    state.capture_search(ctx);
+                } else {
+                    state.read_scout_fields(ctx);
+                }
+            }
+            state.dirty = true;
         }
-
+        if !state.gate()
+            && !clicked
+            && state.receipt.is_none()
+            && !awaiting_reply
+            && state.pending.is_none()
+            && state.roster.read_entry(ctx)
+        {
+            state.dirty = true;
+        }
         let actions = self
             .actions
             .lock()
             .map(|mut queue| std::mem::take(&mut *queue));
+        let pointer_action = actions.as_ref().is_ok_and(|items| !items.is_empty());
         if let Ok(actions) = actions {
             for action in actions {
                 if !state.open {
                     break;
                 }
-                if action == Action::Resize && state.pending.is_none() {
-                    self.resize(ctx, &mut state);
+                // Slots and native text fields refer to the frame before this reply.
+                if awaiting_reply || clicked || state.pending.is_some() {
+                    continue;
+                }
+                if !matches!(action, Action::Roster(roster_view::Input::Slot(_))) {
+                    continue;
+                }
+                if state.receipt.is_some() {
+                    if !awaiting_reply
+                        && state.pending.is_none()
+                        && matches!(action, Action::Roster(input) if state.roster.resolve(input) == Some(roster_view::Input::DismissReceipt))
+                    {
+                        state.receipt = None;
+                        if !state.roster.active() {
+                            state.roster.hide(ctx);
+                        }
+                        state.dirty = true;
+                        break; // no click through to the underlying editor
+                    }
+                    continue;
+                }
+                state.act(ctx, action);
+                break;
+            }
+        }
+        if !state.open {
+            return;
+        }
+        if state.receipt.is_some() && state.pending.is_none() {
+            if state.dirty || state.roster.resized(ctx) {
+                // Never leave an old draft actionable after an uncertain operation or reload failure.
+                if state.status_key == "error" {
+                    state.roster.hide(ctx);
+                    state.nav.alert = false;
+                }
+                let State {
+                    roster,
+                    receipt,
+                    locale,
+                    ..
+                } = &mut *state;
+                let shown =
+                    roster.draw_receipt(ctx, *locale, receipt.as_ref().unwrap(), &self.actions);
+                if shown {
+                    state.dirty = false;
                 } else {
-                    state.act(ctx, action);
+                    state.receipt = None;
+                    state.roster.hide(ctx);
+                    state.status("write_unknown");
+                }
+            }
+            if state.receipt.is_some() {
+                return;
+            }
+        }
+        if state.gate() && state.receipt.is_none() {
+            if !state.dirty {
+                return;
+            }
+            state.dirty = false;
+            if state.draw_gate(ctx, &self.actions) {
+                return;
+            }
+            // If native mounting fails, keep unsaved state available to resume.
+            if state.locked() {
+                state.nav.suspended = true;
+                state.roster.conceal(ctx);
+            } else {
+                state.cancel_read();
+                state.roster.hide(ctx);
+                state.studio = Default::default();
+                state.status("editor_unavailable");
+            }
+            return;
+        }
+        if !clicked
+            && !awaiting_reply
+            && state.receipt.is_none()
+            && state.roster.active()
+            && state.pending.is_none()
+        {
+            if state.roster.resized(ctx) {
+                state.dirty = true;
+            }
+            // A pointer or reply wins the frame. Do not activate a second
+            // control from a tree that is about to be replaced.
+            if !pointer_action && !state.dirty && !state.roster.editing() {
+                if let Some(key) = state.roster.shortcut(ctx) {
+                    state.act(ctx, Action::Roster(key));
                 }
             }
         }
+        if state.office.is_some() {
+            if state.dirty {
+                state.dirty = false;
+                if !state.draw_office(ctx, &self.actions) {
+                    state.roster.conceal(ctx);
+                    state.nav.suspended = true;
+                    state.status("editor_unavailable");
+                }
+            }
+            return;
+        }
+        if state.market.is_some() {
+            if state.dirty {
+                state.dirty = false;
+                if !state.draw_market(ctx, &self.actions) {
+                    state.revoke_market();
+                    state.market = None;
+                    state.roster.conceal(ctx);
+                    state.studio = Default::default();
+                    state.status("editor_unavailable");
+                }
+            }
+            return;
+        }
+        if state.scouting() {
+            if state.dirty {
+                state.dirty = false;
+                if !state.draw_scout(ctx, &self.actions) {
+                    state.roster.conceal(ctx);
+                    state.finish_scout(ctx, false);
+                    state.studio = Default::default();
+                    state.status("editor_unavailable");
+                }
+            } else if !awaiting_reply && !clicked && !pointer_action {
+                state.tick_scout(ctx, dt_micros);
+            }
+            return;
+        }
         if state.open && state.dirty {
-            state.draw(ctx);
+            if state.roster.active()
+                && state.pending.is_none()
+                && state.status_key != "ready"
+                && !state.roster.editing()
+            {
+                state.roster.hide(ctx);
+            }
+            if state.roster.active() {
+                state.dirty = false;
+                if state.pending.is_some() {
+                    return;
+                }
+                let locale = state.locale;
+                state.roster.queued = state.staged.len();
+                if state.roster.draw(ctx, locale, &self.actions) {
+                    return;
+                }
+                if state.roster.editing() {
+                    state.nav.alert = true;
+                    state.dirty = true;
+                    state.status_message = state.locale.text("editor_unavailable").into();
+                    return;
+                }
+                state.roster.hide(ctx);
+                state.status("editor_unavailable");
+            }
+            state.dirty = false;
+            if !state.draw_studio(ctx, &self.actions) {
+                state.roster.conceal(ctx);
+                state.nav.suspended = true;
+                state.status("editor_unavailable");
+            }
         }
     }
 }
@@ -562,192 +905,31 @@ impl EditorClient {
     }
 
     fn open(&self, ctx: &mut StableClient<'_>, state: &mut State) {
-        if !self.mount(ctx, state) {
-            return;
-        }
         if let Ok(mut actions) = self.actions.lock() {
             actions.clear();
         }
         state.open = true;
         state.dirty = true;
         state.locale = state.locale_override.unwrap_or_else(|| game_locale(ctx));
-        ctx.ui_set_visible(SHELL, true);
-        set_input(ctx, "query", &state.browse.query);
-        state.fill_tag(ctx);
-        if state.pending.is_none() && state.area.browse() && !state.browse.loaded {
-            state.list(ctx, state.browse.page);
-        }
-    }
-
-    fn resize(&self, ctx: &mut StableClient<'_>, state: &mut State) {
-        let values: Vec<_> = EDIT_INPUTS.iter().map(|name| get_input(ctx, name)).collect();
-        let old_size = state.page_size;
-        if !ctx.ui_remove_node(SHELL) {
-            return;
-        }
-        state.compact = !state.compact;
-        if let Some(mut workspace) = state.workspace.clone().filter(|_| ctx.save_can_write()) {
-            workspace.compact = Some(state.compact);
-            state.write_workspace(ctx, workspace);
-        }
-        if self.mount(ctx, state) {
-            ctx.ui_set_visible(SHELL, true);
-            for (name, value) in EDIT_INPUTS.iter().zip(values) {
-                set_input(ctx, name, &value);
-            }
-            if state.page_size != old_size {
-                for browser in state.browser_cache.values_mut().chain(std::iter::once(&mut state.browse)) {
-                    browser.page = browser.page * old_size / state.page_size;
-                    browser.loaded = false;
-                }
-                if state.area.browse() {
-                    state.list(ctx, state.browse.page);
-                }
-            }
-        }
-    }
-
-    fn mount(&self, ctx: &mut StableClient<'_>, state: &mut State) -> bool {
-        if ctx.ui_exists(SHELL) {
-            return true;
-        }
-        if !ctx.ui_exists(CAREER_ROOT) {
-            return false;
-        }
-        let (_, _, w, h) = ctx.ui_contents_rect(CAREER_ROOT).unwrap_or((0., 0., 1092., 724.));
-        let mut width = (w as usize).saturating_sub(32).clamp(1060, 1888);
-        let mut height = (h as usize).saturating_sub(32).clamp(692, 1048);
-        state.can_resize = width > 1120 || height > 712;
-        if state.compact {
-            width = width.min(1120);
-            height = height.min(712);
-        }
-        state.page_size = (height - 383) / 24;
-        state.panel_width = width;
-        if !ctx.ui_spawn_source(CAREER_ROOT, &layout(width, height, state.page_size)) {
-            if !state.mount_failed {
-                eprintln!("[Game Editor] The game rejected the editor UI template.");
-                state.mount_failed = true;
-            }
-            return false;
-        }
-        state.mount_failed = false;
-        state.dirty = true;
-
-        let mut handlers = vec![
-            ("close".into(), Action::Close),
-            ("resize".into(), Action::Resize),
-            ("comparison_name".into(), Action::SortBy(BrowseSort::Name)),
-            ("search_players".into(), Action::Kind(RecordKind::Athlete)),
-            ("search_teams".into(), Action::Kind(RecordKind::Team)),
-            ("search_staff".into(), Action::Kind(RecordKind::Staff)),
-            ("filter".into(), Action::Filters),
-            ("apply_filters".into(), Action::ApplyFilters),
-            ("reset_filters".into(), Action::ResetFilters),
-            ("filter_position".into(), Action::PositionFilter),
-            ("filter_free".into(), Action::FreeAgentsFilter),
-            ("sort".into(), Action::Sort),
-            ("select_page".into(), Action::SelectPage),
-            ("scope".into(), Action::Scope),
-            ("economy_scope".into(), Action::Scope),
-            ("max_all".into(), Action::MaxAll),
-            ("save_signing_policy".into(), Action::SaveSigningPolicy),
-            ("clear_signing_policy".into(), Action::ClearSigningPolicy),
-            ("adjust_all".into(), Action::AdjustAll),
-            ("reset_columns".into(), Action::ResetColumns),
-            ("browse_roster_teams".into(), Action::BrowseRosterTeams),
-            ("set_all".into(), Action::SetAll),
-            ("reset_scope".into(), Action::ResetScope),
-            ("use_roster".into(), Action::UseRosterFilter),
-            ("change_source".into(), Action::ChangeTransferSource),
-            ("performance_preview".into(), Action::PerformancePreview),
-            ("performance_apply".into(), Action::PerformanceApply),
-            ("search".into(), Action::Search),
-            ("refresh".into(), Action::Refresh),
-            ("prev".into(), Action::Page(false)),
-            ("next".into(), Action::Page(true)),
-            ("clear".into(), Action::ClearSelection),
-            ("fields_prev".into(), Action::FieldPage(false)),
-            ("fields_next".into(), Action::FieldPage(true)),
-            ("stage".into(), Action::Stage),
-            ("trait_toggle".into(), Action::TraitToggle),
-            ("trait_clear".into(), Action::TraitClear),
-            ("communication_toggle".into(), Action::CommunicationToggle),
-            ("communication_max".into(), Action::CommunicationMax),
-            ("mastery_subset".into(), Action::MasterySubset),
-            ("mastery_clear".into(), Action::MasteryClearChecks),
-            ("show_comparison".into(), Action::Comparison),
-            ("choose_list".into(), Action::CycleSavedList),
-            ("save_list".into(), Action::SaveList),
-            ("use_list".into(), Action::UseList),
-            ("clear_list_filter".into(), Action::ClearListFilter),
-            ("delete_list".into(), Action::DeleteList),
-            ("save_tag".into(), Action::SaveTag),
-            ("clear_tag".into(), Action::ClearTag),
-            ("next_field_choice".into(), Action::NextFieldChoice),
-            ("preview".into(), Action::Preview),
-            ("bulk".into(), Action::BulkPreview),
-            ("transfer".into(), Action::Transfer),
-            ("review_prev".into(), Action::ReviewPage(false)),
-            ("review_next".into(), Action::ReviewPage(true)),
-            ("cancel".into(), Action::Cancel),
-            ("apply".into(), Action::Apply),
-            ("undo".into(), Action::Undo),
-            ("locale".into(), Action::Locale),
-        ];
-        handlers.extend(AREAS.into_iter().enumerate().map(|(index, area)|
-            (format!("route_{index}"), Action::Route(area))));
-        handlers.extend((0..SECTION_TABS).map(|index|
-            (format!("section_{index}"), Action::Section(index))));
-        handlers.extend((0..COMPARISON_COLUMNS.len()).map(|index| {
-            (format!("column_{index}"), Action::ToggleColumn(index))
-        }));
-        handlers.extend(COMPARISON_COLUMNS.iter().enumerate().filter_map(|(index, (_, _, sort))| {
-            Some((format!("comparison_header_{index}"), Action::SortBy((*sort)?)))
-        }));
-        handlers.extend((0..state.page_size).flat_map(|i| {
-            [
-                (format!("record_{i}"), Action::Record(i)),
-                (format!("select_{i}"), Action::Select(i)),
-                (format!("comparison_record_{i}"), Action::Record(i)),
-                (format!("comparison_select_{i}"), Action::Select(i)),
-            ]
-        }));
-        handlers.extend((0..FIELD_ROWS).flat_map(|i| [
-            (format!("field_{i}"), Action::Field(i)),
-            (format!("mastery_field_{i}"), Action::Field(i)),
-            (format!("mastery_check_{i}"), Action::MasteryCheck(i)),
-        ]));
-        for (name, action) in handlers {
-            let actions = Arc::clone(&self.actions);
-            ctx.ui_register_click(&path(&name), "", move |_| {
-                if let Ok(mut queue) = actions.lock() {
-                    if queue.last() != Some(&action) {
-                        queue.push(action);
-                    }
-                }
-            });
-        }
-        let actions = Arc::clone(&self.actions);
-        ctx.ui_register_path_events(&path("query"), move |client| {
-            if client.ui_current_event().is_some_and(|event|
-                event.kind == Some(UiEventKindV1::TextEditComplete))
-            {
-                if let Ok(mut queue) = actions.lock() {
-                    if queue.last() != Some(&Action::Search) {
-                        queue.push(Action::Search);
-                    }
-                }
-            }
-        });
-        true
+        state.dashboard(ctx, None);
     }
 }
 
 impl State {
     fn close(&mut self, ctx: &mut StableClient<'_>) {
+        self.office = None;
+        self.market = None;
+        self.finish_scout(ctx, false);
+        self.studio = Default::default();
+        self.transfer_source = None;
+        self.transfer_destination = None;
+        self.remember();
+        self.cancel_read();
+        self.roster.hide(ctx);
         self.open = false;
-        ctx.ui_set_visible(SHELL, false);
+        if let Some(review) = self.review.as_mut() {
+            review.acknowledged = false;
+        }
     }
 
     fn status(&mut self, key: &'static str) {
@@ -757,11 +939,20 @@ impl State {
     }
 
     fn request(&mut self, ctx: &mut StableClient<'_>, kind: PendingKind, request: Request) {
-        if let Some(payload) = encode_request(&request) {
+        let (serial, payload) = match encode_request(&request) {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.reviewed_drafts.clear();
+                self.reject(Some(kind), reason);
+                return;
+            }
+        };
+        {
             // Ignore delayed responses from commands whose wait expired.
             ctx.take_events();
             if ctx.send_command(COMMAND, &payload) {
                 self.pending = Some(Pending {
+                    serial,
                     kind,
                     elapsed_us: 0,
                 });
@@ -769,19 +960,26 @@ impl State {
                 return;
             }
         }
-        self.status("connection_error");
+        self.reject(Some(kind), "connection_error");
     }
 
     fn list(&mut self, ctx: &mut StableClient<'_>, page: usize) {
+        self.browse_page(ctx, page, false);
+    }
+
+    fn browse_page(&mut self, ctx: &mut StableClient<'_>, page: usize, refresh: bool) {
         let (query, filters) = self.search_request();
+        let size = self.result_size();
+        self.prepare_results(page, size);
         self.request(
             ctx,
             PendingKind::List,
             Request::Browse {
+                refresh,
                 kind: self.kind,
                 query,
                 page,
-                page_size: Some(self.page_size),
+                page_size: Some(size),
                 filters,
                 sort: self.browse.sort,
                 selected: self.browse.selection.iter().copied().collect(),
@@ -790,7 +988,7 @@ impl State {
     }
 
     fn tag_query(&self) -> Option<&str> {
-        (self.area == Area::Search && self.kind == RecordKind::Athlete)
+        ((self.area == Area::Search || self.scouting()) && self.kind == RecordKind::Athlete)
             .then(|| self.browse.query.strip_prefix("tag:"))
             .flatten()
     }
@@ -798,7 +996,10 @@ impl State {
     fn search_request(&self) -> (String, BrowseFilters) {
         let mut filters = self.browse.filters.clone();
         if let Some(tag) = self.tag_query() {
-            let mut tagged = self.workspace.as_ref().map_or_else(BTreeSet::new, |workspace| workspace.tagged_ids(tag));
+            let mut tagged = self
+                .workspace
+                .as_ref()
+                .map_or_else(BTreeSet::new, |workspace| workspace.tagged_ids(tag));
             if let Some(ids) = &filters.ids {
                 tagged.retain(|id| ids.contains(id));
             }
@@ -810,20 +1011,8 @@ impl State {
     }
 
     fn comparison_visible(&self) -> bool {
-        self.area == Area::Search && self.kind != RecordKind::Team
-            && (self.browse.comparison || self.browse.detail.is_none())
-    }
-
-    fn current_tag(&self) -> Option<&str> {
-        let summary = &self.browse.detail.as_ref()?.summary;
-        if summary.kind != RecordKind::Athlete {
-            return None;
-        }
-        self.workspace.as_ref()?.tags.get(&summary.id).map(String::as_str)
-    }
-
-    fn fill_tag(&self, ctx: &mut StableClient<'_>) {
-        set_input(ctx, "tag_input", self.current_tag().unwrap_or_default());
+        self.kind != RecordKind::Team
+            && (self.scouting() || self.browse.comparison || self.browse.detail.is_none())
     }
 
     fn write_workspace(&mut self, ctx: &mut StableClient<'_>, workspace: EditorWorkspace) -> bool {
@@ -843,34 +1032,9 @@ impl State {
         true
     }
 
-    fn edit_tag(&mut self, ctx: &mut StableClient<'_>, remove: bool) {
-        let Some(summary) = self.browse.detail.as_ref().map(|detail| &detail.summary) else { return; };
-        if summary.kind != RecordKind::Athlete || self.section() != Section::Stats || self.comparison_visible() {
-            return;
-        }
-        let Some(mut workspace) = self.workspace.clone() else {
-            self.status("list_unavailable");
-            return;
-        };
-        if remove {
-            workspace.tags.remove(&summary.id);
-        } else {
-            let input = get_input(ctx, "tag_input");
-            let Some(tag) = workspace_label(&input) else {
-                self.status("tag_invalid");
-                return;
-            };
-            workspace.tags.insert(summary.id, tag.to_owned());
-        }
-        if self.write_workspace(ctx, workspace) {
-            self.fill_tag(ctx);
-            self.status("tag_saved");
-        }
-    }
-
-    fn save_list(&mut self, ctx: &mut StableClient<'_>) {
-        let input = get_input(ctx, "list_name");
-        let Some(name) = workspace_label(&input).filter(|_| !self.browse.selection.is_empty()) else {
+    fn save_named_list(&mut self, ctx: &mut StableClient<'_>, input: String) {
+        let Some(name) = workspace_label(&input).filter(|_| !self.browse.selection.is_empty())
+        else {
             self.status("list_invalid");
             return;
         };
@@ -882,7 +1046,9 @@ impl State {
             self.status("list_limit");
             return;
         }
-        workspace.lists.insert(name.to_owned(), self.browse.selection.clone());
+        workspace
+            .lists
+            .insert(name.to_owned(), self.browse.selection.clone());
         if self.write_workspace(ctx, workspace) {
             self.selected_list = Some(name.to_owned());
             self.status("list_saved");
@@ -893,34 +1059,53 @@ impl State {
     }
 
     fn clamp_mastery_page(&mut self, ctx: &mut StableClient<'_>) {
-        if self.active().is_some_and(|field| !self.mastery_matches(field)) {
+        if self
+            .active()
+            .is_some_and(|field| !self.mastery_matches(field))
+        {
             self.browse.active_field = None;
             self.fill_active(ctx);
         }
-        self.browse.field_page = self.browse.field_page
+        self.browse.field_page = self
+            .browse
+            .field_page
             .min(self.field_count().div_ceil(FIELD_ROWS).saturating_sub(1));
         self.dirty = true;
     }
 
     fn next_field_choice(&mut self, ctx: &mut StableClient<'_>) {
-        let Some(field) = self.active().filter(|field| field.editable) else { return; };
-        let Some(choices) = crate::records::field_options(&field.key) else { return; };
+        let Some(field) = self.active().filter(|field| field.editable) else {
+            return;
+        };
+        let Some(choices) = crate::records::field_options(&field.key) else {
+            return;
+        };
         if choices.is_empty() {
             return;
         }
-        let current = self.staged_value(field).unwrap_or_else(|| field.value.clone());
-        let index = choices.iter().position(|choice| Some(*choice) == current.as_str());
+        let current = self
+            .staged_value(field)
+            .unwrap_or_else(|| field.value.clone());
+        let index = choices
+            .iter()
+            .position(|choice| Some(*choice) == current.as_str());
         let next = index.map_or(0, |index| (index + 1) % choices.len());
         self.stage_value(ctx, Value::from(choices[next]));
     }
 
     fn use_list(&mut self, ctx: &mut StableClient<'_>) {
-        let Some(name) = self.selected_list.as_ref() else { return; };
-        if let Some(ids) = self.workspace.as_ref().and_then(|workspace| workspace.lists.get(name)) {
+        let Some(name) = self.selected_list.as_ref() else {
+            return;
+        };
+        if let Some(ids) = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.lists.get(name))
+        {
             self.browse.active_saved_list = Some(name.clone());
             self.browse.filters.ids = Some(ids.clone());
             self.browse.query.clear();
-            set_input(ctx, "query", "");
+            self.scout.clear_query();
             self.list(ctx, 0);
         }
     }
@@ -932,7 +1117,11 @@ impl State {
     }
 
     fn delete_list(&mut self, ctx: &mut StableClient<'_>) {
-        let (Some(name), Some(mut workspace)) = (self.selected_list.clone(), self.workspace.clone()) else { return; };
+        let (Some(name), Some(mut workspace)) =
+            (self.selected_list.clone(), self.workspace.clone())
+        else {
+            return;
+        };
         if workspace.lists.remove(&name).is_some() && self.write_workspace(ctx, workspace) {
             self.selected_list = None;
             self.status("list_deleted");
@@ -950,77 +1139,19 @@ impl State {
         );
     }
 
-    fn route(&mut self, ctx: &mut StableClient<'_>, area: Area) {
-        self.roster_picker = false;
-        let kind = match area {
-            Area::Search => self.search_kind,
-            Area::Players => RecordKind::Athlete,
-            Area::Staff => RecordKind::Staff,
-            Area::Teams => RecordKind::Team,
-            Area::Transfers if self.transfer_source.is_some() => RecordKind::Team,
-            Area::Transfers => RecordKind::Athlete,
-            Area::Economy | Area::Performance => self.kind,
-        };
-        self.switch_browser(ctx, area, kind);
-        if area == Area::Economy && self.pending.is_none() {
-            self.request(ctx, PendingKind::SigningPolicy { update: false }, Request::GetSigningPolicy);
-        }
-        if area == Area::Performance {
-            self.performance_review = false;
-            self.refresh_preset();
-        }
-    }
-
-    fn switch_browser(&mut self, ctx: &mut StableClient<'_>, area: Area, kind: RecordKind) {
+    fn exchange_browser(&mut self, area: Area, kind: RecordKind) -> bool {
         if (self.area, self.kind) != (area, kind) {
-            if self.area.browse() {
-                self.browser_cache.insert(
-                    (self.area, self.kind),
-                    std::mem::take(&mut self.browse),
-                );
+            {
+                self.browser_cache
+                    .insert((self.area, self.kind), std::mem::take(&mut self.browse));
             }
             self.browse = self.browser_cache.remove(&(area, kind)).unwrap_or_default();
             self.area = area;
             self.kind = kind;
-            self.filter_draft = None;
-            set_input(ctx, "query", &self.browse.query);
-            self.fill_active(ctx);
-            self.fill_tag(ctx);
-        }
-        self.status("ready");
-        if self.area.browse() && !self.browse.loaded {
-            self.list(ctx, self.browse.page);
-        }
-    }
 
-    fn open_filters(&mut self, ctx: &mut StableClient<'_>) {
-        let filters = &self.browse.filters;
-        for (label, value) in [
-            ("filter_team", filters.team.map(|id| id.to_string())),
-            ("filter_region", filters.region.map(|id| id.to_string())),
-            ("filter_age_min", filters.age_min.map(|value| value.to_string())),
-            ("filter_age_max", filters.age_max.map(|value| value.to_string())),
-            ("filter_potential_min", filters.potential_min.map(|value| value.to_string())),
-            ("filter_potential_max", filters.potential_max.map(|value| value.to_string())),
-        ] {
-            set_input(ctx, label, value.as_deref().unwrap_or(""));
+            return true;
         }
-        self.filter_draft = Some(filters.clone());
-        self.dirty = true;
-    }
-
-    fn apply_filters(&mut self, ctx: &mut StableClient<'_>) {
-        if let Some(draft) = self.filter_draft.as_ref() {
-            let filters = read_filters(ctx, draft);
-            match filters {
-                Ok(filters) => {
-                    self.browse.filters = filters;
-                    self.filter_draft = None;
-                    self.list(ctx, 0);
-                }
-                Err(()) => self.status("invalid_filter"),
-            }
-        }
+        false
     }
 
     fn refresh_preset(&mut self) {
@@ -1036,10 +1167,121 @@ impl State {
         }
     }
 
+    fn accepts(&self, serial: u64) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| pending.serial == serial)
+    }
+
+    // A failed apply consumes its token. The next attempt must create a new preview.
+    // Drafts remain available to correct or narrow down. Never retry an uncertain write.
+    fn request_failed(&mut self, message: &str) {
+        let kind = self.pending.take().map(|p| p.kind);
+        self.reject(kind, message);
+    }
+
+    fn reject(&mut self, kind: Option<PendingKind>, message: &str) {
+        if matches!(kind, Some(PendingKind::Archive(_))) {
+            self.plan.archive_failed();
+        }
+        if self.office.is_some() {
+            self.revoke_office();
+            if kind.is_some_and(PendingKind::writing) && message == "request_timeout"
+                || matches!(kind, Some(PendingKind::OfficeRead(_))) && self.receipt.is_some()
+            {
+                self.office = None;
+            }
+        }
+        if self.studio.page == roster_view::studio::Page::Move && message == "stale_preview" {
+            self.studio.offer = None;
+        }
+        if self.market.is_some() {
+            self.revoke_market();
+            if kind.is_some_and(PendingKind::writing) || message == "stale_preview" {
+                if matches!(kind, Some(PendingKind::Undo))
+                    && matches!(message, "nothing_to_undo" | "stale_preview")
+                {
+                    self.wage_undo = None;
+                }
+                self.market_failed();
+            }
+        }
+        if matches!(kind, Some(PendingKind::List)) {
+            if !self.browse.loaded {
+                self.browse.clear_detail();
+            }
+        }
+        let uncertain = kind.is_some_and(PendingKind::writing) && message == "request_timeout";
+        let warning = match message {
+            "rollback_failed_restore_backup" | "readback_mismatch_restore_failed" => {
+                Some("rollback_failed_restore_backup")
+            }
+            "transfer_wage_failed" => Some("transfer_wage_failed"),
+            _ if uncertain => Some("write_unknown"),
+            _ if self.receipt.is_some() => Some("reload_failed"),
+            _ => None,
+        };
+        if matches!(kind, Some(PendingKind::Support(..))) {
+            self.roster.support_failed(warning);
+        }
+        if let Some(key) = warning {
+            self.receipt = Some(Receipt::Warning(key));
+            if key != "reload_failed" {
+                self.wage_undo = None;
+                self.office_undo = None;
+            }
+            self.transfer_source = None;
+            self.transfer_destination = None;
+            self.roster.invalidate_undo();
+        }
+        if matches!(
+            kind,
+            Some(PendingKind::Apply | PendingKind::PreviewPage(..) | PendingKind::Preview(_))
+        ) {
+            self.review = None;
+            self.reviewed_drafts.clear();
+        }
+
+        if matches!(
+            kind,
+            Some(
+                PendingKind::GroupWrite(..)
+                    | PendingKind::StaffWrite(..)
+                    | PendingKind::ClubWrite(..)
+                    | PendingKind::RosterMove(_)
+                    | PendingKind::RosterApply(..)
+                    | PendingKind::RosterUndo(_)
+            )
+        ) {
+            self.roster.invalidate_undo();
+        }
+        if kind.is_some_and(PendingKind::writing) {
+            self.browse.loaded = false;
+            for browser in self.browser_cache.values_mut() {
+                browser.loaded = false;
+            }
+        }
+        if let (None, Some(PendingKind::Roster(Some(id)))) = (warning, kind) {
+            self.failed_profile(id);
+        }
+        if warning.is_none() && self.roster.editing() {
+            self.roster.cancel_authority();
+            self.nav.alert = true;
+        }
+        self.status("error");
+        if let Some(op)=kind {self.plan.record(op,warning.unwrap_or(message),None,None);}
+        self.status_message = self.locale.text(warning.unwrap_or(message)).to_owned();
+    }
+
     fn receive(&mut self, ctx: &mut StableClient<'_>, response: Response) {
         let Some(inflight) = self.pending.as_ref().map(|pending| pending.kind) else {
             return;
         };
+        match &response {
+            Response::Applied{count} => self.plan.record(inflight,"host_report",Some(*count),ctx.game_time().map(|(y,m,d,..)|(y,m,d))),
+            Response::Support(_) | Response::SigningPolicy(_) => self.plan.record(inflight,"host_report",None,ctx.game_time().map(|(y,m,d,..)|(y,m,d))),
+            _=>()
+        }
         match response {
             Response::Browse {
                 kind,
@@ -1049,38 +1291,218 @@ impl State {
                 total,
                 records,
                 hidden_selected,
-            } if inflight == PendingKind::List && kind == self.kind &&
-                query == if self.tag_query().is_some() { "" } else { self.browse.query.as_str() } => {
+            } if inflight == PendingKind::List
+                && kind == self.kind
+                && query
+                    == if self.tag_query().is_some() {
+                        ""
+                    } else {
+                        self.browse.query.as_str()
+                    } =>
+            {
+                if self.scouting()
+                    && !self.valid_results(page, pages, total, &records, hidden_selected)
+                {
+                    self.request_failed("stale_preview");
+                    return;
+                }
                 self.pending = None;
+                let size = self.result_size();
+                self.browse.accept_anchor(page, size, total);
                 self.browse.page = page;
                 self.browse.pages = pages;
                 self.browse.total = total;
                 self.browse.records = records;
                 self.browse.hidden_selected = hidden_selected;
-                let refresh_detail = !self.browse.loaded;
+                self.browse.reconcile_detail();
                 self.browse.loaded = true;
                 self.status(if total == 0 { "no_results" } else { "ready" });
-                if refresh_detail {
-                    if let Some(detail) = &self.browse.detail {
-                        self.load_detail(ctx, kind, detail.summary.id);
+                self.reconcile_scout();
+            }
+            Response::Group(players) => self.group_received(ctx, inflight, players),
+            Response::GroupReview {
+                token,
+                page,
+                total,
+                cells,
+            } => self.group_review(inflight, token, page, total, cells),
+            Response::Applied { count } if matches!(inflight, PendingKind::GroupWrite(..)) => {
+                self.group_written(ctx, inflight, count)
+            }
+            Response::OfficeCard { ticket, detail } => self.office_card(inflight, ticket, detail),
+            Response::OfficeReview(page) => self.office_review(inflight, *page),
+            Response::Applied { count } if matches!(inflight, PendingKind::OfficeWrite(..)) => {
+                self.office_written(ctx, inflight, count)
+            }
+            Response::StaffCard(data) => self.receive_staff(ctx, inflight, data),
+            Response::StaffDestinations { staff, clubs } => {
+                self.receive_destinations(inflight, staff, clubs)
+            }
+            Response::StaffReview { token, plan } => {
+                self.receive_staff_review(inflight, token, plan)
+            }
+            Response::Applied { count } if matches!(inflight, PendingKind::StaffWrite(..)) => {
+                self.staff_written(ctx, inflight, count)
+            }
+            Response::Club(report) => self.club_received(ctx, inflight, report),
+            Response::ClubReview { team, token, edits } => {
+                self.club_review(inflight, team, token, edits)
+            }
+            Response::Applied { count } if matches!(inflight, PendingKind::ClubWrite(..)) => {
+                self.club_written(ctx, inflight, count)
+            }
+            Response::Support(panel) => {
+                if !self.open || !matches!(inflight,PendingKind::Support(id, _) if id==panel.player)
+                    || !self.roster.install_panel(panel){
+                    self.request_failed("stale_preview");return;
+                }
+                if inflight.writing() {
+                    self.browse.loaded = false;
+                    for browser in self.browser_cache.values_mut() { browser.loaded = false; }
+                }
+                self.pending=None;
+                self.status("ready");
+            }
+            Response::Archive(report) => {
+                if !self.open || self.studio.page != roster_view::studio::Page::Lab
+                    || !matches!(inflight, PendingKind::Archive(id) if id == report.league)
+                    || !self.plan.accept_archive(report, |id| ctx.team_name(id))
+                {
+                    self.request_failed("stale_preview");
+                    return;
+                }
+                self.pending = None;
+                self.status("ready");
+            }
+            Response::Fixtures {player,games}=>{
+                if !self.open || !matches!(inflight, PendingKind::Fixtures(p) if p==player)
+                    || !self.roster.set_fixtures(player,games) {
+                    self.request_failed("stale_preview");
+                    return;
+                }
+                self.pending=None;
+                self.status("ready");
+            }
+            Response::RosterClubs { player, clubs } => {
+                if !self.open
+                    || !matches!(inflight,PendingKind::RosterClubs(p) if p==player)
+                    || !self.roster.accept_clubs(player, clubs)
+                {
+                    self.request_failed("stale_preview");
+                    return;
+                }
+                self.pending = None;
+                self.status("ready");
+            }
+            Response::RosterQuote {
+                token,
+                plan,
+                changes,
+                policy,
+            } => {
+                if !self.open
+                    || !matches!(inflight, PendingKind::RosterPreview)
+                    || !self.roster.accept_quote(token, plan, changes, policy)
+                {
+                    self.request_failed("stale_preview");
+                    return;
+                }
+                self.pending = None;
+                self.status("ready");
+            }
+            Response::Roster(data) => {
+                if !matches!(inflight,PendingKind::Roster(id) if id.is_none() || id==Some(data.id))
+                    || !self.accept_profile(data, ctx.game_date())
+                {
+                    self.request_failed("record_unavailable");
+                    return;
+                }
+                self.pending = None;
+                self.status("ready");
+            }
+            Response::RosterReview {
+                token,
+                page,
+                total,
+                edits,
+            } => {
+                let expected = match inflight {
+                    PendingKind::RosterPreview => page == 0,
+                    PendingKind::RosterNext(t, p) => (t, p) == (token, page),
+                    _ => return,
+                };
+                if !self.open || !expected {
+                    self.request_failed("stale_preview");
+                    return;
+                }
+                match self.roster.verify_page(token, page, total, &edits) {
+                    Ok(Some(req)) => {
+                        self.pending = None;
+                        self.request(ctx, PendingKind::RosterNext(token, page + 1), req);
                     }
+                    Ok(None) => {
+                        self.pending = None;
+                        self.status("ready");
+                    }
+                    Err(()) => self.request_failed("stale_preview"),
+                }
+            }
+            Response::Applied { .. }
+                if matches!(
+                    inflight,
+                    PendingKind::RosterMove(_)
+                        | PendingKind::RosterApply(..)
+                        | PendingKind::RosterUndo(_)
+                ) =>
+            {
+                let (id, token) = match inflight {
+                    PendingKind::RosterApply(id, token) => (id, Some(token)),
+                    PendingKind::RosterUndo(id) | PendingKind::RosterMove(id) => (id, None),
+                    _ => unreachable!(),
+                };
+                self.pending = None;
+                if matches!(inflight, PendingKind::RosterMove(_)) {
+                    self.roster.moved();
+                    self.transfer_source = None;
+                    self.transfer_destination = None;
+                } else {
+                    self.roster.completed(id, token);
+                }
+                self.browse.loaded = false;
+                for browser in self.browser_cache.values_mut() {
+                    browser.loaded = false;
+                }
+                if self.open && self.roster.active() {
+                    self.request(
+                        ctx,
+                        PendingKind::Roster(Some(id)),
+                        Request::Roster {
+                            player: Some(id),
+                            club: None,
+                            navigating: false,
+                        },
+                    );
+                } else {
+                    self.status("ready");
                 }
             }
             Response::Detail(detail) => {
-                let change_count = match inflight {
-                    PendingKind::Detail(kind, id, count)
+                let outcome = match inflight {
+                    PendingKind::Detail(kind, id, result)
                         if kind == detail.summary.kind && id == detail.summary.id =>
                     {
-                        count
+                        result
                     }
                     _ => return,
                 };
-                let same_record = self.browse
+                let same_record = self
+                    .browse
                     .detail
                     .as_ref()
                     .is_some_and(|current| current.summary.id == detail.summary.id);
                 self.pending = None;
                 if !same_record {
+                    self.studio.batch.clear();
                     self.browse.field_page = 0;
                     self.browse.active_field = None;
                     self.browse.checked_mastery.clear();
@@ -1088,29 +1510,40 @@ impl State {
                         self.browse.mastery_subset = MasterySubset::All;
                     }
                 } else {
+                    let prior = self.browse.checked_mastery.len();
                     self.browse.checked_mastery.retain(|key| {
-                        detail.fields.iter().any(|field| &field.key == key && field.editable)
+                        detail
+                            .fields
+                            .iter()
+                            .any(|field| &field.key == key && field.editable)
                     });
+                    if self.browse.checked_mastery.len() != prior {
+                        self.browse.checked_mastery.clear();
+                        self.browse.mastery_subset = MasterySubset::Checked;
+                    }
                 }
                 if let Some(record) = self.browse.records.iter_mut().find(|record| {
                     record.kind == detail.summary.kind && record.id == detail.summary.id
                 }) {
                     *record = detail.summary.clone();
                 }
-                self.staged.retain(|draft| {
-                    draft.edit.kind != detail.summary.kind || draft.edit.id != detail.summary.id
-                        || detail.fields.iter().any(|field| {
-                            field.key == draft.edit.key && field.value == draft.edit.before
-                        })
-                });
                 self.browse.detail = Some(detail);
-                self.browse.field_page = self.browse
+                self.active_champions = ctx.champion_names().into_iter().collect();
+                if let Some(key) = self.studio.reopen.take() {
+                    let pos = self.section_fields().position(|f| f.key == key);
+                    if let Some(n) = pos {
+                        self.browse.field_page = n / FIELD_ROWS;
+                        self.browse.active_field = Some(key)
+                    }
+                }
+                self.browse.field_page = self
+                    .browse
                     .field_page
                     .min(self.field_count().div_ceil(FIELD_ROWS).saturating_sub(1));
                 self.fill_active(ctx);
-                self.fill_tag(ctx);
-                if let Some(count) = change_count {
-                    self.applied_status(count);
+
+                if let Some(result) = outcome {
+                    self.edit_status(result);
                 } else {
                     self.status("ready");
                 }
@@ -1132,8 +1565,23 @@ impl State {
                     }
                     _ => return,
                 };
+                let incoming = Review {
+                    acknowledged: false,
+                    kind,
+                    token,
+                    changes,
+                    page,
+                    pages,
+                    total,
+                    affected,
+                };
+                if !incoming.valid(self.review.as_ref()) || !self.market_check(&incoming) {
+                    self.request_failed("stale_preview");
+                    return;
+                }
                 self.pending = None;
                 if total == 0 {
+                    self.revoke_market();
                     self.review = None;
                     let status = if kind == PreviewKind::Wages {
                         "no_signed_wages"
@@ -1142,15 +1590,7 @@ impl State {
                     };
                     self.status(status);
                 } else {
-                    self.review = Some(Review {
-                        kind,
-                        token,
-                        changes,
-                        page,
-                        pages,
-                        total,
-                        affected,
-                    });
+                    self.review = Some(incoming);
                     self.status("review_changes");
                 }
             }
@@ -1158,19 +1598,32 @@ impl State {
                 if matches!(inflight, PendingKind::Apply | PendingKind::Undo) =>
             {
                 self.pending = None;
+                if self.market.is_some() {
+                    self.market_applied(count);
+                    return;
+                }
+                self.roster.invalidate_undo();
+                let result = if inflight == PendingKind::Undo {
+                    EditOutcome::Undone(count)
+                } else {
+                    EditOutcome::Applied(count)
+                };
                 let applied_review = self.review.take();
                 if let Some(review) = applied_review {
                     if review.kind == PreviewKind::Staged {
                         self.staged.retain(|draft| {
                             let edit = &draft.edit;
-                            !self.reviewed_drafts.contains(&(edit.kind, edit.id, edit.key.clone()))
+                            !self
+                                .reviewed_drafts
+                                .contains(&(edit.kind, edit.id, edit.key.clone()))
                         });
                         self.reviewed_drafts.clear();
                     }
-                    if review.kind == PreviewKind::Transfer {
+                    if matches!(review.kind, PreviewKind::Transfer | PreviewKind::Offer) {
+                        self.studio.offer = None;
                         self.transfer_source = None;
                         self.transfer_destination = None;
-                        self.switch_browser(ctx, Area::Transfers, RecordKind::Athlete);
+                        self.studio.page = roster_view::studio::Page::Home;
                     }
                 }
                 for browser in self.browser_cache.values_mut() {
@@ -1182,31 +1635,53 @@ impl State {
                         let RecordSummary { kind, id, .. } = record.summary;
                         self.request(
                             ctx,
-                            PendingKind::Detail(kind, id, Some(count)),
+                            PendingKind::Detail(kind, id, Some(result)),
                             Request::Detail { kind, id },
                         );
                     }
                 }
-                self.applied_status(count);
+                self.edit_status(result);
             }
-            Response::SigningPolicy(policy) if matches!(inflight, PendingKind::SigningPolicy { .. }) => {
+            Response::OfferInfo(basis) if matches!(inflight, PendingKind::OfferRead(_)) => {
+                if inflight != PendingKind::OfferRead(basis.athlete)
+                    || basis.owner != ctx.player_team_id()
+                    || !self.offer_loaded(basis)
+                {
+                    return self.request_failed("stale_preview");
+                }
+                self.pending = None;
+                self.status("ready");
+            }
+            Response::SigningPolicy(policy)
+                if matches!(inflight, PendingKind::SigningPolicy { .. }) =>
+            {
+                if !self.market_loaded(
+                    policy,
+                    matches!(inflight, PendingKind::SigningPolicy { update: true }),
+                ) {
+                    return self.request_failed("stale_preview");
+                }
                 self.pending = None;
                 self.signing_policy = policy;
-                self.status(if inflight == (PendingKind::SigningPolicy { update: true }) {
-                    "signing_policy_saved"
-                } else { "ready" });
+                self.status(
+                    if inflight == (PendingKind::SigningPolicy { update: true }) {
+                        "signing_policy_saved"
+                    } else {
+                        "ready"
+                    },
+                );
             }
-            Response::Error(message) => {
-                self.pending = None;
-                self.status("error");
-                self.status_message = self.locale.text(&message).to_owned();
-            }
+            Response::Error(message) => self.request_failed(&message),
             _ => {}
         }
     }
 
-    fn applied_status(&mut self, count: usize) {
-        self.status("success");
+    fn edit_status(&mut self, result: EditOutcome) {
+        let (key, count) = match result {
+            EditOutcome::Applied(n) => ("success", n),
+            EditOutcome::Undone(n) => ("undo_success", n),
+        };
+        self.status(key);
         self.status_message = self.locale.format_integer(count as i64);
     }
 
@@ -1227,14 +1702,20 @@ impl State {
     }
 
     fn section_fields(&self) -> impl Iterator<Item = &Field> {
-        self.browse.detail.iter().flat_map(|detail| detail.fields.iter()).filter(|field| {
-            field.section == self.section() && (field.section != Section::Mastery
-                || self.mastery_matches(field))
-        })
+        self.browse
+            .detail
+            .iter()
+            .flat_map(|detail| detail.fields.iter())
+            .filter(|field| {
+                field.section == self.section()
+                    && (field.section != Section::Mastery || self.mastery_matches(field))
+            })
     }
 
     fn mastery_matches(&self, field: &Field) -> bool {
-        let Some(champion) = field.key.strip_prefix("mastery.") else { return false };
+        let Some(champion) = field.key.strip_prefix("mastery.") else {
+            return false;
+        };
         match self.browse.mastery_subset {
             MasterySubset::All => true,
             MasterySubset::Active => self.active_champions.contains(champion),
@@ -1245,26 +1726,33 @@ impl State {
 
     fn field_at(&self, row: usize) -> Option<&Field> {
         self.section_fields().nth(
-                self.browse.field_page
-                    .saturating_mul(FIELD_ROWS)
-                    .saturating_add(row),
-            )
+            self.browse
+                .field_page
+                .saturating_mul(FIELD_ROWS)
+                .saturating_add(row),
+        )
     }
 
     fn active(&self) -> Option<&Field> {
         let name = self.browse.active_field.as_ref()?;
-        self.browse.detail
+        self.browse
+            .detail
             .as_ref()?
             .fields
             .iter()
             .find(|field| &field.key == name)
     }
 
-    fn fill_active(&self, ctx: &mut StableClient<'_>) {
+    fn fill_active(&mut self, _ctx: &mut StableClient<'_>) {
         let text = self.active().map_or_else(String::new, |field| {
-            field_input_value(field, &self.staged_value(field).unwrap_or_else(|| field.value.clone()))
+            field_input_value(
+                field,
+                &self
+                    .staged_value(field)
+                    .unwrap_or_else(|| field.value.clone()),
+            )
         });
-        set_input(ctx, "value", &text);
+        self.studio.value = text;
     }
 
     fn staged_value(&self, field: &Field) -> Option<Value> {
@@ -1285,8 +1773,150 @@ impl State {
     }
 
     fn act(&mut self, ctx: &mut StableClient<'_>, action: Action) {
-        if action == Action::Close {
-            self.close(ctx);
+        if let Action::Roster(input) = action {
+            if self.in_studio() {
+                if let Some(roster_view::Input::Studio(c)) = self.roster.resolve(input) {
+                    self.studio_action(ctx, c);
+                }
+                return;
+            }
+            if self.office.is_some() {
+                if let Some(i) = self.roster.resolve(input) {
+                    self.office_action(ctx, i)
+                }
+                return;
+            }
+            if self.market.is_some() {
+                if let Some(i) = self.roster.resolve(input) {
+                    self.market_action(ctx, i)
+                }
+                return;
+            }
+            if self.pending.is_some() || self.review.is_some() || self.performance_review {
+                return;
+            }
+            use roster_view::Input;
+            let Some(input) = self.roster.resolve(input) else {
+                return;
+            };
+            if self.scouting() {
+                self.scout_action(ctx, input);
+                return;
+            }
+            if input == Input::Back
+                && self.scout.originates_here()
+                && !self.gate()
+                && !self.roster.editing()
+                && self.roster.active()
+            {
+                if self.staff_action(ctx, input) || self.club_action(ctx, input) {
+                    return;
+                }
+            }
+            if self.navigate(ctx, input) {
+                return;
+            }
+            let browsing_tips = self.roster.showing_tips();
+            if self.roster.handle_tips(input) {
+                if self.dirty || !browsing_tips || !self.roster.paint_tip(ctx, self.locale) {
+                    self.dirty = true;
+                }
+                return;
+            }
+            if self.group_action(ctx, input)
+                || self.staff_action(ctx, input)
+                || self.club_action(ctx, input)
+            {
+                return;
+            }
+            if self.roster.active() {
+                match input {
+                    Input::Language => self.act(ctx, Action::Locale),
+                    Input::Edit
+                    | Input::Terms
+                    | Input::Clauses
+                    | Input::Clubs
+                    | Input::Release
+                    | Input::Group(_)
+                    | Input::Undo
+                        if !self.staged.is_empty() =>
+                    {
+                        self.roster.queue_pending();
+                        self.dirty = true;
+                    }
+                    Input::Market(roster_view::market::Cmd::Open(offers))
+                        if self.roster.slots_contain(input) =>
+                    {
+                        self.start_market(ctx, offers)
+                    }
+                    Input::Support(cmd) if self.roster.slots_contain(input) => {
+                        if !self.staged.is_empty(){self.roster.queue_pending();self.dirty=true;}
+                        else {self.support_action(ctx,cmd)}
+                    }
+                    Input::Clauses if self.roster.slots_contain(input) => {
+                        self.roster.handle(input);
+                        self.dirty=true;
+                        if let Some(player)=self.roster.fixture_request(){
+                            self.request(ctx,PendingKind::Fixtures(player),Request::Fixtures{player});
+                        }
+                    }
+                    Input::Clubs => {
+                        if let Some(player) = self.roster.club_request() {
+                            self.request(
+                                ctx,
+                                PendingKind::RosterClubs(player),
+                                Request::RosterClubs { player },
+                            );
+                        }
+                    }
+                    Input::Confirm => {
+                        if let Some((player, req)) = self.roster.confirmed_move() {
+                            self.request(ctx, PendingKind::RosterMove(player), req);
+                        }
+                    }
+                    Input::Preview => {
+                        if let Some(request) = self.roster.guarded_preview() {
+                            self.request(ctx, PendingKind::RosterPreview, request);
+                        }
+                    }
+                    Input::Apply => {
+                        if let Some((player, token)) = self.roster.apply_target() {
+                            self.request(
+                                ctx,
+                                PendingKind::RosterApply(player, token),
+                                Request::Apply { token },
+                            );
+                        }
+                    }
+                    Input::Undo => {
+                        if let Some((player, token)) = self.roster.undo_target() {
+                            self.request(
+                                ctx,
+                                PendingKind::RosterUndo(player),
+                                Request::RosterUndo { player, token },
+                            );
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = self.roster.handle(input) {
+                            self.request(
+                                ctx,
+                                PendingKind::Roster(Some(id)),
+                                Request::Roster {
+                                    player: Some(id),
+                                    club: None,
+                                    navigating: input != Input::Refresh,
+                                },
+                            );
+                        } else {
+                            self.dirty = true;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if self.roster.active() && !matches!(action, Action::Locale) {
             return;
         }
         if action == Action::Locale {
@@ -1307,6 +1937,7 @@ impl State {
         if let Some(review) = self.review.as_ref() {
             match action {
                 Action::Cancel => {
+                    self.reviewed_drafts.clear();
                     self.review = None;
                     self.status("ready");
                 }
@@ -1323,14 +1954,15 @@ impl State {
                         );
                     }
                 }
+                Action::ReviewAck if review.last() && review.needs_ack() => {
+                    let checked = !review.acknowledged;
+                    self.review.as_mut().unwrap().acknowledged = checked;
+                    self.dirty = true;
+                }
                 Action::Apply => {
-                    self.request(
-                        ctx,
-                        PendingKind::Apply,
-                        Request::Apply {
-                            token: review.token,
-                        },
-                    );
+                    if let Some(request) = review.apply_request() {
+                        self.request(ctx, PendingKind::Apply, request);
+                    }
                 }
                 _ => {}
             }
@@ -1338,51 +1970,6 @@ impl State {
         }
 
         match action {
-            Action::Route(area) => self.route(ctx, area),
-            Action::Kind(kind) if self.area == Area::Search => {
-                self.search_kind = kind;
-                self.switch_browser(ctx, Area::Search, kind);
-            }
-            Action::Search if self.area.browse() && self.filter_draft.is_none() => {
-                self.browse.query = get_input(ctx, "query").trim().chars().take(100).collect();
-                self.list(ctx, 0);
-            }
-            Action::Filters if self.area.browse() => {
-                if self.filter_draft.take().is_some() {
-                    self.dirty = true;
-                } else {
-                    self.open_filters(ctx);
-                }
-            }
-            Action::ApplyFilters => self.apply_filters(ctx),
-            Action::ResetFilters => {
-                self.browse.filters = BrowseFilters::default();
-                self.browse.active_saved_list = None;
-                self.filter_draft = None;
-                self.roster_filter = None;
-                self.list(ctx, 0);
-            }
-            Action::PositionFilter => {
-                const POSITIONS: [Option<&str>; 6] = [
-                    None, Some("top"), Some("jungle"), Some("mid"), Some("bottom"), Some("support"),
-                ];
-                if let Some(draft) = self.filter_draft.as_mut() {
-                    let position = POSITIONS.iter()
-                        .position(|item| *item == draft.position.as_deref()).unwrap_or(0);
-                    draft.position = POSITIONS[(position + 1) % POSITIONS.len()].map(str::to_owned);
-                    self.dirty = true;
-                }
-            }
-            Action::FreeAgentsFilter => {
-                if let Some(draft) = self.filter_draft.as_mut() {
-                    draft.free_agents = !draft.free_agents;
-                    self.dirty = true;
-                }
-            }
-            Action::SortBy(sort) if self.comparison_visible() => {
-                self.browse.sort = sort;
-                self.list(ctx, 0);
-            }
             Action::Sort => {
                 self.browse.sort = match self.browse.sort {
                     BrowseSort::Name if self.kind == RecordKind::Athlete => BrowseSort::Rating,
@@ -1394,59 +1981,20 @@ impl State {
                 };
                 self.list(ctx, 0);
             }
-            Action::Refresh => {
-                if self.area == Area::Performance {
-                    self.performance_review = false;
-                    self.refresh_preset();
-                } else if self.area.browse() {
-                    self.browse.loaded = false;
-                    self.list(ctx, self.browse.page);
-                }
-            }
             Action::Page(next) => {
                 let page = adjacent(self.browse.page, self.browse.pages, next);
                 if page != self.browse.page {
                     self.list(ctx, page);
                 }
             }
-            Action::Record(row) => {
-                if let Some(record) = self.browse.records.get(row).cloned() {
-                    if self.area == Area::Transfers {
-                        if self.transfer_source.is_some() {
-                            self.transfer_destination = Some(record);
-                            self.status("ready");
-                        } else {
-                            self.transfer_source = Some(record);
-                            self.transfer_destination = None;
-                            set_input(ctx, "transfer_fee", "0");
-                            self.switch_browser(ctx, Area::Transfers, RecordKind::Team);
-                        }
-                    } else if self.roster_picker && record.kind == RecordKind::Team {
-                        self.open_roster(ctx, record);
-                    } else {
-                        self.browse.comparison = false;
-                        self.load_detail(ctx, record.kind, record.id);
-                    }
-                }
-            }
-            Action::Select(row) => {
-                if let Some(record) = self.browse.records.get(row) {
-                    if !self.browse.selection.remove(&record.id) {
-                        self.browse.selection.insert(record.id);
-                    }
-                    self.dirty = true;
-                }
-            }
             Action::SelectPage => {
-                self.browse.selection.extend(self.browse.records.iter().map(|record| record.id));
-                self.dirty = true;
-            }
-            Action::ClearSelection => {
-                self.browse.selection.clear();
-                self.browse.hidden_selected = 0;
+                self.browse
+                    .selection
+                    .extend(self.browse.records.iter().map(|record| record.id));
                 self.dirty = true;
             }
             Action::Section(index) if index < self.sections().len() => {
+                self.studio.batch.clear();
                 self.browse.section_index = index;
                 self.browse.field_page = 0;
                 self.browse.active_field = None;
@@ -1459,6 +2007,7 @@ impl State {
                 self.status("choose_field");
             }
             Action::FieldPage(next) => {
+                self.browse.active_field = None;
                 self.browse.field_page = adjacent(
                     self.browse.field_page,
                     self.field_count().div_ceil(FIELD_ROWS),
@@ -1473,10 +2022,15 @@ impl State {
             }
             Action::Stage => self.stage(ctx, None),
             Action::TraitToggle => {
-                if let Some(field) = self.active().filter(|field| field.section == Section::Traits) {
+                if let Some(field) = self
+                    .active()
+                    .filter(|field| field.section == Section::Traits)
+                {
                     if let Some(current) = field.value.as_i64() {
-                        let proposed = self.staged_value(field)
-                            .and_then(|value| value.as_i64()).unwrap_or(current);
+                        let proposed = self
+                            .staged_value(field)
+                            .and_then(|value| value.as_i64())
+                            .unwrap_or(current);
                         let target = if trait_active(current) != trait_active(proposed) {
                             current
                         } else if trait_active(proposed) {
@@ -1489,18 +2043,27 @@ impl State {
                 }
             }
             Action::TraitClear => {
-                if self.active().is_some_and(|field| field.section == Section::Traits && field.editable) {
+                if self
+                    .active()
+                    .is_some_and(|field| field.section == Section::Traits && field.editable)
+                {
                     self.stage_value(ctx, Value::from(0));
                 }
             }
             Action::CommunicationToggle => {
-                if let Some(field) = self.active().filter(|field|
-                    field.section == Section::Languages && field.editable)
+                if let Some(field) = self
+                    .active()
+                    .filter(|field| field.section == Section::Languages && field.editable)
                 {
-                    let proposed = self.staged_value(field).unwrap_or_else(|| field.value.clone());
+                    let proposed = self
+                        .staged_value(field)
+                        .unwrap_or_else(|| field.value.clone());
                     if proposed.is_null() {
-                        let value = if field.value.is_null() { Value::from(1) }
-                            else { field.value.clone() };
+                        let value = if field.value.is_null() {
+                            Value::from(1)
+                        } else {
+                            field.value.clone()
+                        };
                         self.stage_value(ctx, value);
                     } else {
                         self.stage_value(ctx, Value::Null);
@@ -1508,15 +2071,19 @@ impl State {
                 }
             }
             Action::CommunicationMax => {
-                if let Some(maximum) = self.active().filter(|field| {
-                    field.section == Section::Languages && field.editable
-                }).and_then(|field| field.max) {
+                if let Some(maximum) = self
+                    .active()
+                    .filter(|field| field.section == Section::Languages && field.editable)
+                    .and_then(|field| field.max)
+                {
                     self.stage_value(ctx, Value::from(maximum));
                 }
             }
             Action::MasterySubset if self.section() == Section::Mastery => {
                 self.browse.mastery_subset = match self.browse.mastery_subset {
-                    MasterySubset::All if self.active_champions.is_empty() => MasterySubset::Checked,
+                    MasterySubset::All if self.active_champions.is_empty() => {
+                        MasterySubset::Checked
+                    }
                     MasterySubset::All => MasterySubset::Active,
                     MasterySubset::Active => MasterySubset::Inactive,
                     MasterySubset::Inactive => MasterySubset::Checked,
@@ -1527,7 +2094,11 @@ impl State {
                 self.status("ready");
             }
             Action::MasteryCheck(row) if self.section() == Section::Mastery => {
-                if let Some(key) = self.field_at(row).filter(|field| field.editable).map(|field| field.key.clone()) {
+                if let Some(key) = self
+                    .field_at(row)
+                    .filter(|field| field.editable)
+                    .map(|field| field.key.clone())
+                {
                     if !self.browse.checked_mastery.remove(&key) {
                         self.browse.checked_mastery.insert(key);
                     }
@@ -1538,29 +2109,28 @@ impl State {
                 self.browse.checked_mastery.clear();
                 self.clamp_mastery_page(ctx);
             }
-            Action::Comparison if self.area == Area::Search => {
-                self.browse.comparison = true;
-                self.dirty = true;
-            }
-            Action::CycleSavedList if self.comparison_visible() && self.kind == RecordKind::Athlete => {
+            Action::CycleSavedList
+                if self.comparison_visible() && self.kind == RecordKind::Athlete =>
+            {
                 if let Some(workspace) = &self.workspace {
-                    self.selected_list = workspace.lists.keys().find(|name| self.selected_list.as_ref()
-                        .is_none_or(|current| *name > current))
-                        .or_else(|| workspace.lists.keys().next()).cloned();
+                    self.selected_list = workspace
+                        .lists
+                        .keys()
+                        .find(|name| {
+                            self.selected_list
+                                .as_ref()
+                                .is_none_or(|current| *name > current)
+                        })
+                        .or_else(|| workspace.lists.keys().next())
+                        .cloned();
                     self.dirty = true;
                 }
             }
-            Action::SaveList if self.comparison_visible() && self.kind == RecordKind::Athlete => self.save_list(ctx),
-            Action::UseList if self.comparison_visible() && self.kind == RecordKind::Athlete => self.use_list(ctx),
-            Action::ClearListFilter if self.comparison_visible() && self.kind == RecordKind::Athlete => self.clear_list_filter(ctx),
-            Action::DeleteList if self.comparison_visible() && self.kind == RecordKind::Athlete => self.delete_list(ctx),
-            Action::SaveTag => self.edit_tag(ctx, false),
-            Action::ClearTag => self.edit_tag(ctx, true),
             Action::NextFieldChoice => self.next_field_choice(ctx),
             Action::Scope => self.cycle_scope(),
             Action::MaxAll => self.preview_section(ctx, SectionBatchAction::Max),
             Action::SetAll | Action::AdjustAll => {
-                if let Ok(value) = get_input(ctx, "batch_value").trim().parse::<i64>() {
+                if let Ok(value) = self.studio.batch.trim().parse::<i64>() {
                     if action == Action::AdjustAll && value == 0 {
                         self.status("invalid_value");
                         return;
@@ -1591,7 +2161,8 @@ impl State {
                 if let Some(scope) = self.record_scope() {
                     let kind = self.kind;
                     let section = self.section();
-                    self.staged.retain(|draft| !draft.in_scope(kind, section, &scope));
+                    self.staged
+                        .retain(|draft| !draft.in_scope(kind, section, &scope));
                     self.fill_active(ctx);
                     self.status("reset_drafts");
                 } else {
@@ -1599,72 +2170,89 @@ impl State {
                 }
             }
             Action::Preview => {
-                if self.area == Area::Economy {
-                    self.preview_wages(ctx);
-                } else if self.area == Area::Transfers {
+                if self.studio.page == roster_view::studio::Page::Move {
                     self.preview_transfer(ctx);
                 } else if let Some(scope) = self.record_scope() {
-                    let edits = self.scoped_drafts(&scope).map(|draft| draft.edit.clone())
+                    let drafts = self
+                        .scoped_drafts(&scope)
+                        .map(|draft| (draft.edit.clone(), draft.team))
                         .collect::<Vec<_>>();
-                    if edits.is_empty() {
+                    if drafts.is_empty() {
                         return;
                     }
-                    self.reviewed_drafts = edits.iter().map(|edit|
-                        (edit.kind, edit.id, edit.key.clone())).collect();
-                    self.request(ctx, PendingKind::Preview(PreviewKind::Staged), Request::Preview { edits });
+                    self.reviewed_drafts = drafts
+                        .iter()
+                        .map(|(edit, _)| (edit.kind, edit.id, edit.key.clone()))
+                        .collect();
+                    self.request(
+                        ctx,
+                        PendingKind::Preview(PreviewKind::Staged),
+                        Request::DraftPreview { drafts },
+                    );
                 }
             }
             Action::BulkPreview => {
-                if let Some(field) = self.active()
+                if let Some(field) = self
+                    .active()
                     .filter(|field| field.editable && field.value.is_number())
                 {
                     if !self.browse.selection.is_empty() {
-                        if let Some(after) = parse_value(field, &get_input(ctx, "value")) {
-                            self.request(ctx, PendingKind::Preview(PreviewKind::Bulk),
+                        if let Some(after) = parse_value(field, &self.studio.value) {
+                            self.request(
+                                ctx,
+                                PendingKind::Preview(PreviewKind::Bulk),
                                 Request::BulkPreview {
                                     kind: self.kind,
                                     ids: self.browse.selection.iter().copied().collect(),
                                     key: field.key.clone(),
                                     after,
-                                });
+                                },
+                            );
                         } else {
                             self.status("invalid_value");
                         }
                     }
                 }
             }
-            Action::Transfer => {
-                if let Some(detail) = self.browse.detail.as_ref()
-                    .filter(|detail| detail.summary.kind == RecordKind::Athlete)
+            Action::Release => {
+                if let Some(detail) = self
+                    .browse
+                    .detail
+                    .as_ref()
+                    .filter(|d| d.summary.team_id.is_some())
                 {
+                    let request = Request::ReleasePreview {
+                        kind: detail.summary.kind,
+                        id: detail.summary.id,
+                    };
+                    self.request(ctx, PendingKind::Preview(PreviewKind::Release), request);
+                }
+            }
+            Action::Transfer => {
+                if let Some(detail) = self.browse.detail.as_ref().filter(|detail| {
+                    detail.summary.kind == RecordKind::Athlete
+                        || (detail.summary.kind == RecordKind::Staff
+                            && detail.summary.team_id.is_some())
+                }) {
                     self.transfer_source = Some(detail.summary.clone());
                     self.transfer_destination = None;
-                    set_input(ctx, "transfer_fee", "0");
-                    self.route(ctx, Area::Transfers);
+                    self.studio.fee = "0".into();
+                    self.studio.page = roster_view::studio::Page::Move;
+                    self.refresh_transfer(ctx);
                 }
             }
-            Action::ChangeTransferSource => {
-                self.transfer_source = None;
-                self.transfer_destination = None;
-                self.switch_browser(ctx, Area::Transfers, RecordKind::Athlete);
-            }
-            Action::BrowseRosterTeams if self.area == Area::Players => {
-                self.route(ctx, Area::Teams);
-                self.roster_picker = true;
-            }
-            Action::UseRosterFilter => {
-                if let Some(team) = self.browse.detail.as_ref()
-                    .filter(|detail| detail.summary.kind == RecordKind::Team)
-                    .map(|detail| detail.summary.clone())
-                {
-                    self.open_roster(ctx, team);
-                }
+            Action::Offer(action) => {
+                let Some(request) = self.workspace_offer(action) else {
+                    return self.status("stale_preview");
+                };
+                self.request(ctx, PendingKind::Preview(PreviewKind::Offer), request);
             }
             Action::PerformancePreview => {
                 self.refresh_preset();
-                self.performance_review = self.performance.as_ref().is_some_and(|status|
-                    status.state == PresetState::On ||
-                    (status.state == PresetState::Off && !status.changes.is_empty()));
+                self.performance_review = self.performance.as_ref().is_some_and(|status| {
+                    status.state == PresetState::On
+                        || (status.state == PresetState::Off && !status.changes.is_empty())
+                });
             }
             Action::PerformanceApply if self.performance_review => {
                 if let Some(expected) = &self.performance {
@@ -1683,48 +2271,12 @@ impl State {
                 }
             }
             Action::Cancel => {
-                if self.area == Area::Performance {
-                    self.performance_review = false;
-                    self.status("ready");
-                } else if self.filter_draft.take().is_some() {
-                    self.status("ready");
-                }
-            }
-            Action::SaveSigningPolicy if self.area == Area::Economy => {
-                if let Some((min, max)) = self.read_wage_bounds(ctx) {
-                    let policy = crate::signing_policy::SigningPolicy { min, max };
-                    self.request(ctx, PendingKind::SigningPolicy { update: true },
-                        Request::SetSigningPolicy(Some(policy)));
-                }
-            }
-            Action::ClearSigningPolicy if self.area == Area::Economy => {
-                self.request(ctx, PendingKind::SigningPolicy { update: true }, Request::SetSigningPolicy(None));
+                self.performance_review = false;
+                self.status("ready");
             }
             Action::Undo => self.request(ctx, PendingKind::Undo, Request::Undo),
             _ => {}
         }
-    }
-
-    fn open_roster(&mut self, ctx: &mut StableClient<'_>, team: RecordSummary) {
-        self.roster_picker = false;
-        self.roster_filter = Some(team.clone());
-        self.browser_cache.insert((self.area, self.kind), std::mem::take(&mut self.browse));
-        let key = (Area::Players, RecordKind::Athlete);
-        self.browse = self.browser_cache.remove(&key).unwrap_or_default();
-        self.area = key.0;
-        self.kind = key.1;
-        self.browse.filters = BrowseFilters { team: Some(team.id), ..BrowseFilters::default() };
-        self.browse.query.clear();
-        self.browse.detail = None;
-        self.browse.active_field = None;
-        self.browse.selection.clear();
-        self.browse.hidden_selected = 0;
-        self.browse.active_saved_list = None;
-        self.batch_scope = ScopeChoice::Current;
-        self.filter_draft = None;
-        set_input(ctx, "query", "");
-        self.fill_active(ctx);
-        self.list(ctx, 0);
     }
 
     fn save_columns(&mut self, ctx: &mut StableClient<'_>) {
@@ -1735,75 +2287,53 @@ impl State {
         self.dirty = true;
     }
 
-    fn selected_players(&self) -> Option<&Browser> {
-        [Area::Players, Area::Search].into_iter()
-            .filter_map(|area| self.browser_cache.get(&(area, RecordKind::Athlete)))
-            .find(|browser| !browser.selection.is_empty())
-    }
-
-    fn roster_id(&self) -> Option<RecordId> {
-        let team = self.roster_filter.as_ref().map(|record| record.id);
-        if self.area == Area::Economy {
-            return team.or_else(|| self.browser_cache.get(&(Area::Teams, RecordKind::Team))?
-                .detail.as_ref().map(|detail| detail.summary.id));
-        }
-        self.browse.filters.team.or_else(|| self.browse.detail.as_ref()?.summary.team_id)
-            .or(team)
-    }
-
-    fn scope(&self, choice: ScopeChoice, wages: bool) -> Option<EditScope> {
-        match choice {
-            ScopeChoice::Current if !wages => {
-                let id = self.browse.detail.as_ref()?.summary.id;
-                Some(EditScope::Ids(vec![id]))
-            }
-            ScopeChoice::Selected => {
-                let selected = if wages { &self.selected_players()?.selection }
-                    else { &self.browse.selection };
-                (!selected.is_empty()).then(|| EditScope::Ids(selected.iter().copied().collect()))
-            }
-            ScopeChoice::Roster if wages || self.kind != RecordKind::Team => {
-                self.roster_id().map(EditScope::Roster)
+    fn record_scope(&self) -> Option<EditScope> {
+        let detail = &self.browse.detail.as_ref()?.summary;
+        match self.batch_scope {
+            ScopeChoice::Current => Some(EditScope::Ids(vec![detail.id])),
+            ScopeChoice::Selected if !self.browse.selection.is_empty() => Some(EditScope::Ids(
+                self.browse.selection.iter().copied().collect(),
+            )),
+            ScopeChoice::Roster if self.kind != RecordKind::Team => {
+                detail.team_id.map(EditScope::Roster)
             }
             _ => None,
         }
     }
-
-    fn record_scope(&self) -> Option<EditScope> {
-        self.scope(self.batch_scope, false)
-    }
-
     fn cycle_scope(&mut self) {
-        let wages = self.area == Area::Economy;
-        let choices = if wages {
-            [ScopeChoice::Career, ScopeChoice::Selected, ScopeChoice::Roster]
-        } else {
-            [ScopeChoice::Current, ScopeChoice::Selected, ScopeChoice::Roster]
-        };
-        let current = if wages { self.wage_scope } else { self.batch_scope };
-        let index = choices.iter().position(|choice| *choice == current).unwrap_or(0);
-        let choice = (1..=choices.len()).map(|step| choices[(index + step) % choices.len()])
-            .find(|choice| *choice == ScopeChoice::Career || self.scope(*choice, wages).is_some());
-        if let Some(choice) = choice {
-            if wages { self.wage_scope = choice; } else { self.batch_scope = choice; }
-            self.dirty = true;
+        for _ in 0..3 {
+            self.batch_scope = match self.batch_scope {
+                ScopeChoice::Current => ScopeChoice::Selected,
+                ScopeChoice::Selected => ScopeChoice::Roster,
+                _ => ScopeChoice::Current,
+            };
+            if self.record_scope().is_some() {
+                break;
+            }
         }
+        self.dirty = true
     }
 
     fn scoped_drafts<'a>(&'a self, scope: &'a EditScope) -> impl Iterator<Item = &'a Draft> {
         let kind = self.kind;
         let section = self.section();
-        self.staged.iter().filter(move |draft| draft.in_scope(kind, section, scope))
+        self.staged
+            .iter()
+            .filter(move |draft| draft.in_scope(kind, section, scope))
     }
 
     fn preview_section(&mut self, ctx: &mut StableClient<'_>, action: SectionBatchAction) {
         if let Some(scope) = self.record_scope() {
             let section = self.section();
-            let request = if section == Section::Mastery && (self.browse.mastery_subset != MasterySubset::All
-                || !self.browse.checked_mastery.is_empty())
+            let request = if section == Section::Mastery
+                && (self.browse.mastery_subset != MasterySubset::All
+                    || !self.browse.checked_mastery.is_empty())
             {
                 let keys: Vec<_> = if self.browse.checked_mastery.is_empty() {
-                    self.section_fields().filter(|field| field.editable).map(|field| field.key.clone()).collect()
+                    self.section_fields()
+                        .filter(|field| field.editable)
+                        .map(|field| field.key.clone())
+                        .collect()
                 } else {
                     self.browse.checked_mastery.iter().cloned().collect()
                 };
@@ -1811,9 +2341,18 @@ impl State {
                     self.status("no_batch_fields");
                     return;
                 }
-                Request::MasteryPreview { scope, keys, action }
+                Request::MasteryPreview {
+                    scope,
+                    keys,
+                    action,
+                }
             } else {
-                Request::SectionPreview { kind: self.kind, scope, section, action }
+                Request::SectionPreview {
+                    kind: self.kind,
+                    scope,
+                    section,
+                    action,
+                }
             };
             self.request(ctx, PendingKind::Preview(PreviewKind::Section), request);
         } else {
@@ -1822,10 +2361,23 @@ impl State {
     }
 
     fn preview_transfer(&mut self, ctx: &mut StableClient<'_>) {
-        let (Some(source), Some(destination)) =
-            (&self.transfer_source, &self.transfer_destination)
-        else { return };
-        let raw = get_input(ctx, "transfer_fee");
+        let (Some(source), Some(destination)) = (&self.transfer_source, &self.transfer_destination)
+        else {
+            return;
+        };
+        if source.kind == RecordKind::Staff {
+            let Some(employer) = source.team_id else {
+                return self.status("ws_staff_signed");
+            };
+            let request = Request::WorkspaceStaff {
+                employer,
+                staff: source.id,
+                team: destination.id,
+            };
+            self.request(ctx, PendingKind::Preview(PreviewKind::Transfer), request);
+            return;
+        }
+        let raw = &self.studio.fee;
         let fee = if raw.trim().is_empty() {
             0.0
         } else if let Ok(value) = raw.trim().parse::<f64>() {
@@ -1838,12 +2390,8 @@ impl State {
             self.status("invalid_value");
             return;
         }
-        let athlete = source.id;
-        let team = destination.id;
-        let request = if fee == 0.0 {
-            Request::TransferPreview { athlete, team }
-        } else {
-            Request::PaidTransferPreview { athlete, team, fee }
+        let Some(request) = self.workspace_transfer(fee) else {
+            return self.status("stale_preview");
         };
         self.request(ctx, PendingKind::Preview(PreviewKind::Transfer), request);
     }
@@ -1857,7 +2405,7 @@ impl State {
             self.status("uneditable");
             return;
         }
-        let raw = forced_value.map_or_else(|| get_input(ctx, "value"), str::to_owned);
+        let raw = forced_value.map_or_else(|| self.studio.value.clone(), str::to_owned);
         let Some(after) = parse_value(field, &raw) else {
             self.status("invalid_value");
             return;
@@ -1883,6 +2431,7 @@ impl State {
         };
         let section = field.section;
         let team = record.summary.team_id;
+        let name_at_stage = record.summary.name.clone();
         let opposite = opposite_playstyle(&edit.key);
         self.staged.retain(|Draft { edit: item, .. }| {
             item.kind != edit.kind
@@ -1892,720 +2441,27 @@ impl State {
         if edit.before == edit.after {
             self.status("no_change");
         } else {
-            self.staged.push(Draft { edit, section, team });
+            self.staged.push(Draft {
+                name_at_stage,
+                edit,
+                section,
+                team,
+            });
             self.status("staged");
         }
         self.fill_active(ctx);
     }
+}
 
-    fn read_wage_bounds(&mut self, ctx: &StableClient<'_>) -> Option<(Option<i64>, Option<i64>)> {
-        let bounds = [get_input(ctx, "minimum"), get_input(ctx, "maximum")];
-        let parse = |text: &str| -> Result<Option<i64>, ()> {
-            if text.trim().is_empty() {
-                return Ok(None);
-            }
-            text.trim()
-                .parse::<i64>()
-                .ok()
-                .filter(|value| *value >= 0)
-                .map(Some)
-                .ok_or(())
-        };
-        let (Ok(min), Ok(max)) = (parse(&bounds[0]), parse(&bounds[1])) else {
-            self.status("invalid_value");
-            return None;
-        };
-        if (min.is_none() && max.is_none()) || min.zip(max).is_some_and(|(min, max)| min > max) {
-            self.status("invalid_value");
-            return None;
-        }
-        Some((min, max))
-    }
-
-    fn preview_wages(&mut self, ctx: &mut StableClient<'_>) {
-        let Some((min, max)) = self.read_wage_bounds(ctx) else { return; };
-        let scope = self.scope(self.wage_scope, true);
-        if self.wage_scope != ScopeChoice::Career && scope.is_none() {
-            self.status("no_batch_scope");
-            return;
-        }
-        self.request(
-            ctx,
-            PendingKind::Preview(PreviewKind::Wages),
-            Request::ScopedSalaryPreview { min, max, scope },
-        );
-    }
-
-    fn draw(&mut self, ctx: &mut StableClient<'_>) {
-        let locale = self.locale;
-        let t = |key| locale.text(key);
-        let review = self.review.is_some();
-        let filters = self.filter_draft.is_some();
-        let wages = self.area == Area::Economy;
-        let transfer = self.area == Area::Transfers;
-        let perf = self.area == Area::Performance;
-        let records = self.area.records();
-        let browse = self.area.browse();
-        let comparison = self.comparison_visible();
-        let scope = self.record_scope();
-        let scoped_drafts = scope.as_ref().is_some_and(|scope| self.scoped_drafts(scope).next().is_some());
-
-        text(ctx, "title", t("title"));
-        btn_text(ctx, "close", t("close"));
-        visible(ctx, "resize", self.can_resize && !review && !filters && self.pending.is_none());
-        btn_text(ctx, "resize", t(if self.compact { "expand_panel" } else { "restore_panel" }));
-        let lang_kind = if self.locale_override.is_some() { "language" } else { "automatic" };
-        btn_text(ctx, "locale", &format!("{} · {}", t(lang_kind), locale.native_name()));
-        for (index, area) in AREAS.into_iter().enumerate() {
-            let node = format!("route_{index}");
-            btn_text(ctx, &node, t(area.label()));
-            highlight(ctx, &node, area == self.area);
-        }
-
-        for (node, label) in [
-            ("search", "search"), ("filter", "filters"), ("refresh", "refresh"),
-            ("clear", "clear_selection"), ("select_page", "select_page"),
-            ("preview", "preview"), ("cancel", "cancel"), ("apply", "apply"), ("undo", "undo"),
-            ("stage", "stage"), ("bulk", "bulk_preview"), ("transfer", "transfer"),
-            ("use_roster", "use_roster_filter"), ("change_source", "change_source"),
-            ("max_all", "max_all"), ("set_all", "set_all"), ("reset_scope", "reset_scope"),
-            ("apply_filters", "apply_filters"), ("reset_filters", "reset_filters"),
-            ("performance_preview", "performance_preview"),
-        ] {
-            btn_text(ctx, node, t(label));
-        }
-        for node in ["prev", "fields_prev", "review_prev"] { btn_text(ctx, node, "‹"); }
-        for node in ["next", "fields_next", "review_next"] { btn_text(ctx, node, "›"); }
-        let status = match (self.status_key, self.status_message.as_str()) {
-            (key, "") => t(key).to_owned(),
-            ("success", count) => format!("{count} · {}", t("success")),
-            (_, message) => message.to_owned(),
-        };
-        let pending_count = self.staged.len();
-        let status = if pending_count > 0 && !review {
-            format!("{} · {}    {status}", t("pending_changes"), pending_count)
-        } else { status };
-        text(ctx, "status", &status);
-        visible(ctx, "browser_background", browse);
-        visible(ctx, "browser_prompt", !browse);
-        let prompt_key = if wages { "salary_intro" } else { "performance_intro" };
-        text(ctx, "browser_prompt", t(prompt_key));
-        visible(ctx, "refresh", !review && !filters && (browse || perf));
-        visible(ctx, "undo", !review && !filters && (records || wages));
-        visible(ctx, "cancel", review || filters || (perf && self.performance_review));
-        visible(ctx, "apply", review);
-        visible(ctx, "preview",
-            !review && !filters && (wages || (records && !comparison && scoped_drafts) ||
-                (transfer && self.transfer_source.is_some() && self.transfer_destination.is_some())));
-
-        let show_list = browse && !filters && !review;
-        visible(ctx, "browse_roster_teams", show_list && self.area == Area::Players);
-        btn_text(ctx, "browse_roster_teams", t("choose_roster"));
-        visible(ctx, "roster_picker_hint", show_list && self.roster_picker);
-        text(ctx, "roster_picker_hint", t("choose_roster_hint"));
-        self.draw_browser(ctx, show_list, records);
-        self.draw_filters(ctx, browse && filters && !review);
-        self.draw_record(ctx, records && !review && !comparison, scope.as_ref(), scoped_drafts, !filters);
-        self.draw_comparison(ctx, comparison && !review && !filters);
-        let return_to_search = records && self.area == Area::Search && self.kind != RecordKind::Team
-            && !review && !filters && !comparison;
-        visible(ctx, "show_comparison", return_to_search);
-        btn_text(ctx, "show_comparison", t("comparison"));
-        self.draw_transfers(ctx, transfer && !review);
-        self.draw_economy(ctx, wages && !review);
-        self.draw_performance(ctx, perf && !review);
-        self.draw_review(ctx);
-
-        if !review {
-            let (header, hint) = if wages {
-                (t("economy").to_owned(), t("weekly_salary").to_owned())
-            } else if transfer {
-                (t("transfers").to_owned(), t(if self.transfer_source.is_some() {
-                    "transfer_pick_team"
-                } else { "choose_transfer_source" }).to_owned())
-            } else if perf {
-                (t("performance").to_owned(), t("performance_intro").to_owned())
-            } else if comparison {
-                let hint = if self.kind == RecordKind::Athlete {
-                    t("tag_search_hint")
-                } else {
-                    t("comparison_hint")
-                };
-                let filters = &self.browse.filters;
-                let has_visible_filters = filters.team.is_some() || filters.region.is_some()
-                    || filters.position.is_some() || filters.free_agents || filters.age_min.is_some()
-                    || filters.age_max.is_some() || filters.potential_min.is_some() || filters.potential_max.is_some();
-                (t("comparison").to_owned(), if has_visible_filters { String::new() } else { hint.to_owned() })
-            } else if let Some(detail) = self.browse.detail.as_ref() {
-                let hint = match self.section() {
-                    Section::Traits if self.field_count() > 0 => t("trait_threshold").to_owned(),
-                    Section::Languages => detail.communication.as_ref()
-                        .and_then(|communication| communication.native_region)
-                        .map_or_else(
-                            || t("communication_native_unresolved").to_owned(),
-                            |region| format!("{} · {}", t("communication_native"), region_label(locale, region)),
-                        ),
-                    _ => short(&detail.summary.subtitle, 34),
-                };
-                (short(&detail.summary.name, if return_to_search { 31 } else { 45 }), hint)
-            } else {
-                (t("no_selection").to_owned(), t("browse_intro").to_owned())
-            };
-            text(ctx, "detail_title", &header);
-            text(ctx, "detail_hint", &hint);
-        }
-        self.dirty = false;
-    }
-
-    fn draw_browser(&self, ctx: &mut StableClient<'_>, shown: bool, allow_selection: bool) {
-        let locale = self.locale;
-        let t = |key| locale.text(key);
-        for name in ["query", "search", "filter", "list_page", "prev", "next", "filter_summary"] {
-            visible(ctx, name, shown);
-        }
-        visible(ctx, "sort", shown && self.kind != RecordKind::Team);
-        btn_text(ctx, "sort", &format!("{} · {}", t("sort"), t(sort_key(self.browse.sort))));
-        visible(ctx, "selected_count", shown && allow_selection);
-        visible(ctx, "select_page", shown && allow_selection && !self.browse.records.is_empty());
-        visible(ctx, "clear", shown && allow_selection && !self.browse.selection.is_empty());
-        for (kind, node, name) in [
-            (RecordKind::Athlete, "search_players", "players"),
-            (RecordKind::Staff, "search_staff", "staff"),
-            (RecordKind::Team, "search_teams", "teams"),
-        ] {
-            visible(ctx, node, shown && self.area == Area::Search);
-            btn_text(ctx, node, t(name));
-            highlight(ctx, node, self.kind == kind);
-        }
-        let filters = &self.browse.filters;
-        let mut tags = Vec::new();
-        if let Some(team) = filters.team {
-            let display = self.roster_filter.as_ref().filter(|record| record.id == team)
-                .map_or_else(|| format!("#{team}"), |record| record.name.clone());
-            tags.push(display);
-        }
-        if let Some(region) = filters.region {
-            tags.push(region_label(locale, region));
-        }
-        if let Some(position) = &filters.position {
-            tags.push(locale.field_label(&format!("field.position.{position}")).into_owned());
-        }
-        if filters.free_agents {
-            tags.push(t("free_agents").into());
-        }
-        if filters.age_min.is_some() || filters.age_max.is_some()
-            || filters.potential_min.is_some() || filters.potential_max.is_some() {
-            for (label, amount) in [
-                ("age_min", filters.age_min), ("age_max", filters.age_max),
-                ("potential_min", filters.potential_min), ("potential_max", filters.potential_max),
-            ] {
-                if let Some(amount) = amount {
-                    tags.push(format!("{} {amount}", t(label)));
-                }
-            }
-        }
-        visible(ctx, "filter_summary", shown && self.area != Area::Search && !tags.is_empty());
-        text(ctx, "filter_summary", &short(&tags.join(" · "), 38));
-        visible(ctx, "scout_filters", shown && self.comparison_visible() && !tags.is_empty());
-        text(ctx, "scout_filters", &tags.join(" · "));
-        text(ctx, "list_page", &format!("{} {} / {} · {}",
-            t("page"), self.browse.page + 1, self.browse.pages.max(1),
-            locale.format_integer(self.browse.total as i64)));
-        let selected = format!("{} · {}", t("selected"),
-            locale.format_integer(self.browse.selection.len() as i64));
-        let selection = if self.browse.hidden_selected == 0 {
-            selected
-        } else {
-            format!("{selected} · {} {}", self.browse.hidden_selected, t("hidden_selected"))
-        };
-        text(ctx, "selected_count", &selection);
-
-        let current = if self.area == Area::Transfers {
-            self.transfer_destination.as_ref()
-        } else {
-            self.browse.detail.as_ref().map(|detail| &detail.summary)
-        };
-        for row in 0..self.page_size {
-            let record_path = format!("record_{row}");
-            let select_path = format!("select_{row}");
-            let record = self.browse.records.get(row).filter(|_| shown && !self.comparison_visible());
-            visible(ctx, &record_path, record.is_some());
-            visible(ctx, &select_path, record.is_some() && allow_selection);
-            if let Some(record) = record {
-                let mark = if current.is_some_and(|selected| selected.id == record.id) { "› " } else { "" };
-                let metric = match self.browse.sort {
-                    BrowseSort::Name if record.free_agent => Some(t("free_agents").to_owned()),
-                    BrowseSort::Name => (!record.subtitle.is_empty()).then(|| record.subtitle.clone()),
-                    BrowseSort::Rating => record.rating.map(|value| locale.format_decimal(value)),
-                    BrowseSort::Potential => record.potential.map(|value| locale.format_integer(value)),
-                    BrowseSort::Salary => record.salary.map(|value| locale.format_decimal(value)),
-                    BrowseSort::ContractEnd => record.contract_end.as_deref().map(|raw|
-                        locale.format_date(date_only(raw)).into_owned()),
-                };
-                let caption = metric.map_or_else(
-                    || format!("{mark}{}", short(&record.name, 28)),
-                    |metric| format!("{mark}{} · {}", short(&record.name, 20), short(&metric, 16)),
-                );
-                btn_text(ctx, &record_path, &caption);
-                highlight(ctx, &record_path, !mark.is_empty());
-                btn_text(ctx, &select_path, if self.browse.selection.contains(&record.id) { "✓" } else { "+" });
-            }
-        }
-    }
-
-    fn draw_comparison(&self, ctx: &mut StableClient<'_>, shown: bool) {
-        let locale = self.locale;
-        visible(ctx, "comparison_name", shown);
-        let heading = |key, sort| {
-            let suffix = if sort == Some(self.browse.sort) {
-                if matches!(self.browse.sort, BrowseSort::Name) { " ↑" } else { " ↓" }
-            } else { "" };
-            format!("{}{suffix}", locale.text(key))
-        };
-        btn_text(ctx, "comparison_name", &heading("sort_name", Some(BrowseSort::Name)));
-        visible(ctx, "columns_caption", shown);
-        text(ctx, "columns_caption", locale.text("scout_columns"));
-        visible(ctx, "reset_columns", shown && !self.hidden_columns.is_empty());
-        btn_text(ctx, "reset_columns", locale.text("reset_columns"));
-        let step = self.panel_width.saturating_sub(1060) / (COMPARISON_COLUMNS.len() + 1);
-        let mut x = 515 + step;
-        for (column, (key, width, sort)) in COMPARISON_COLUMNS.iter().enumerate() {
-            let toggle = format!("column_{column}");
-            let enabled = !self.hidden_columns.contains(*key);
-            visible(ctx, &toggle, shown);
-            if shown {
-                btn_text(ctx, &toggle, &format!("{}  {}", if enabled { "✓" } else { "○" }, locale.text(key)));
-                highlight(ctx, &toggle, enabled);
-            }
-            let name = format!("comparison_header_{column}");
-            visible(ctx, &name, shown && enabled);
-            if shown && enabled {
-                let position = format!("x: {x}px;");
-                ctx.ui_set_properties(&path(&name), &position);
-                for row in 0..self.browse.records.len().min(self.page_size) {
-                    let node = format!("comparison_cell_{row}_{column}");
-                    ctx.ui_set_properties(&path(&node), &position);
-                }
-                x += width + step;
-            }
-            if sort.is_some() {
-                btn_text(ctx, &name, &heading(key, *sort));
-                highlight(ctx, &name, *sort == Some(self.browse.sort));
-            } else {
-                text(ctx, &name, locale.text(key));
-            }
-        }
-        for row in 0..self.page_size {
-            let record = self.browse.records.get(row).filter(|_| shown);
-            let name = format!("comparison_record_{row}");
-            let select = format!("comparison_select_{row}");
-            visible(ctx, &name, record.is_some());
-            visible(ctx, &select, record.is_some());
-            for column in 0..COMPARISON_COLUMNS.len() {
-                visible(ctx, &format!("comparison_cell_{row}_{column}"), record.is_some()
-                    && !self.hidden_columns.contains(COMPARISON_COLUMNS[column].0));
-            }
-            if let Some(record) = record {
-                let tag = self.workspace.as_ref().and_then(|workspace| workspace.tags.get(&record.id))
-                    .filter(|_| self.kind == RecordKind::Athlete);
-                let caption = tag.map_or_else(
-                    || short(&record.name, 15),
-                    |tag| format!("{} · {}", short(&record.name, 8), short(tag, 6)),
-                );
-                btn_text(ctx, &name, &caption);
-                btn_text(ctx, &select, if self.browse.selection.contains(&record.id) { "✓" } else { "+" });
-                let team = if record.free_agent { locale.text("free_agents") } else { &record.subtitle };
-                let cells = [
-                    (!team.is_empty()).then(|| short(team, 13)),
-                    (!record.positions.is_empty()).then(|| {
-                        let names: Vec<_> = record.positions.iter().take(2).map(|position| {
-                            locale.field_label(&format!("field.position.{position}")).into_owned()
-                        }).collect();
-                        names.join(" / ")
-                    }),
-                    record.age.map(|value| locale.format_integer(value)),
-                    record.rating.map(|value| locale.format_decimal(value)),
-                    record.potential.map(|value| locale.format_integer(value)),
-                    record.salary.map(|value| locale.format_decimal(value)),
-                    record.contract_end.as_deref().map(|raw| locale.format_date(date_only(raw)).into_owned()),
-                ];
-                for (column, value) in cells.iter().enumerate() {
-                    text(ctx, &format!("comparison_cell_{row}_{column}"), value.as_deref().unwrap_or("—"));
-                }
-            }
-        }
-        let lists = shown && self.kind == RecordKind::Athlete;
-        let workspace = self.workspace.as_ref().filter(|_| lists);
-        let selected = self.selected_list.as_ref().filter(|name| workspace.is_some_and(|w| w.lists.contains_key(*name)));
-        let writable = workspace.is_some() && ctx.save_can_write();
-        visible(ctx, "saved_lists", lists);
-        let lists_label = self.browse.active_saved_list.as_ref().map_or_else(
-            || locale.text("saved_lists").to_owned(),
-            |name| format!("{} · {}", locale.text("saved_lists"), short(name, 26)),
-        );
-        text(ctx, "saved_lists", &lists_label);
-        for (name, key, visible_now) in [
-            ("choose_list", "choose_list", workspace.is_some_and(|w| !w.lists.is_empty())),
-            ("use_list", "load_list", selected.is_some()),
-            ("clear_list_filter", "clear_list_filter", lists && self.browse.active_saved_list.is_some()),
-            ("delete_list", "delete_list", writable && selected.is_some()),
-            ("save_list", "save_list", writable),
-        ] {
-            visible(ctx, name, visible_now);
-            let caption = if name == "choose_list" {
-                selected.map_or_else(|| locale.text(key).to_owned(), |name| format!("{} ▾", short(name, 22)))
-            } else { locale.text(key).to_owned() };
-            btn_text(ctx, name, &caption);
-        }
-        visible(ctx, "list_name", writable);
-        visible(ctx, "list_name_label", writable);
-        text(ctx, "list_name_label", locale.text("list_name"));
-    }
-
-    fn draw_filters(&self, ctx: &mut StableClient<'_>, shown: bool) {
-        let locale = self.locale;
-        let t = |key| locale.text(key);
-        let athlete = self.kind == RecordKind::Athlete;
-        let team = self.kind == RecordKind::Team;
-        for (node, label, supported) in [
-            ("filter_team", "team_id", !team), ("filter_region", "region_id", true),
-            ("filter_age_min", "age_min", !team), ("filter_age_max", "age_max", !team),
-            ("filter_potential_min", "potential_min", athlete),
-            ("filter_potential_max", "potential_max", athlete),
-        ] {
-            let label_node = format!("{node}_label");
-            visible(ctx, node, shown && supported);
-            visible(ctx, &label_node, shown && supported);
-            text(ctx, &label_node, t(label));
-        }
-        for name in ["filter_heading", "apply_filters", "reset_filters"] { visible(ctx, name, shown); }
-        for name in ["filter_position", "filter_free"] { visible(ctx, name, shown && athlete); }
-        text(ctx, "filter_heading", t("advanced_filters"));
-        if let Some(draft) = self.filter_draft.as_ref() {
-            let position = draft.position.as_ref().map_or_else(
-                || t("all_positions").to_owned(),
-                |position| locale.field_label(&format!("field.position.{position}")).into_owned(),
-            );
-            btn_text(ctx, "filter_position", &format!("{} · {position}", t("position")));
-            btn_text(ctx, "filter_free", &format!("{} · {}", t("free_agents"),
-                t(if draft.free_agents { "enabled" } else { "disabled" })));
-        }
-    }
-
-    fn draw_record(
-        &self,
-        ctx: &mut StableClient<'_>,
-        shown: bool,
-        scope: Option<&EditScope>,
-        scoped_drafts: bool,
-        allow_actions: bool,
-    ) {
-        let locale = self.locale;
-        let t = |key| locale.text(key);
-        let has_detail = shown && self.browse.detail.is_some();
-        let section = self.section();
-        let active = self.active().filter(|_| has_detail);
-        let editable = active.is_some_and(|field| field.editable) && allow_actions;
-        let choice = editable && active.is_some_and(|field| crate::records::field_options(&field.key).is_some());
-        let mastery = has_detail && section == Section::Mastery;
-        let checked = mastery && !self.browse.checked_mastery.is_empty();
-        let batch = has_detail && allow_actions && scope.is_some() && matches!(
-            section, Section::Stats | Section::Mastery | Section::Staff | Section::Team);
-        let bulk = editable && !self.browse.selection.is_empty()
-            && active.is_some_and(|field| field.value.is_number());
-        let fields = if has_detail { self.field_count() } else { 0 };
-        for index in 0..SECTION_TABS {
-            let node = format!("section_{index}");
-            let candidate = self.sections().get(index).filter(|_| has_detail);
-            visible(ctx, &node, candidate.is_some());
-            if let Some(candidate) = candidate {
-                btn_text(ctx, &node, t(section_tab_key(*candidate)));
-                highlight(ctx, &node, section == *candidate);
-            }
-        }
-        for node in ["fields_prev", "fields_next", "field_page"] {
-            visible(ctx, node, has_detail && fields > FIELD_ROWS);
-        }
-        visible(ctx, "value", editable && !choice);
-        visible(ctx, "current", active.is_some());
-        visible(ctx, "proposed", editable);
-        for node in ["batch_value", "batch_value_label", "set_all"] { visible(ctx, node, batch && fields > 0); }
-        btn_text(ctx, "set_all", t(if section == Section::Team { "set_budgets" }
-            else if checked { "mastery_set_checked" } else { "set_all" }));
-        visible(ctx, "adjust_all", batch && fields > 0 && section != Section::Team);
-        btn_text(ctx, "adjust_all", t("adjust_by"));
-        visible(ctx, "max_all", batch && fields > 0 && section != Section::Team);
-        btn_text(ctx, "max_all", t(if checked { "mastery_max_checked" } else if section == Section::Stats { "max_attributes" } else { "max_all" }));
-        visible(ctx, "mastery_subset", mastery);
-        btn_text(ctx, "mastery_subset", t(self.browse.mastery_subset.label()));
-        visible(ctx, "mastery_clear", checked && allow_actions);
-        btn_text(ctx, "mastery_clear", &format!("{} · {}", t("mastery_clear_checks"), self.browse.checked_mastery.len()));
-        visible(ctx, "scope", has_detail && allow_actions && section != Section::Averages);
-        if has_detail {
-            btn_text(ctx, "scope", &scope_label(locale, self.batch_scope, scope));
-        }
-        visible(ctx, "reset_scope", has_detail && allow_actions && scoped_drafts);
-        visible(ctx, "stage", editable && !choice);
-        visible(ctx, "next_field_choice", choice);
-        btn_text(ctx, "next_field_choice", t("field_choice_next"));
-        visible(ctx, "bulk", bulk && !matches!(section, Section::Traits | Section::Languages));
-        visible(ctx, "transfer", has_detail && allow_actions && !mastery && self.kind == RecordKind::Athlete);
-        visible(ctx, "use_roster", has_detail && allow_actions && self.kind == RecordKind::Team);
-        visible(ctx, "trait_axis", has_detail && section == Section::Traits && fields > 0);
-        visible(ctx, "empty_fields", has_detail && fields == 0);
-        text(ctx, "trait_axis", t("playstyle_axis"));
-        text(ctx, "empty_fields", t("no_section_fields"));
-        text(ctx, "batch_value_label", t("batch_value"));
-        text(ctx, "field_page", &format!("{} {} / {}", t("page"),
-            self.browse.field_page + 1, fields.div_ceil(FIELD_ROWS).max(1)));
-
-        let trait_value = active.filter(|field| editable && field.section == Section::Traits)
-            .and_then(|field| self.staged_value(field).unwrap_or_else(|| field.value.clone()).as_i64());
-        visible(ctx, "trait_toggle", trait_value.is_some());
-        visible(ctx, "trait_clear", trait_value.is_some_and(|value| value > 0));
-        btn_text(ctx, "trait_clear", t("remove_trait"));
-        if let Some(value) = trait_value {
-            btn_text(ctx, "trait_toggle", t(if trait_active(value) { "deactivate_trait" } else { "activate_trait" }));
-        }
-        let communication_value = active.filter(|field| editable && field.section == Section::Languages)
-            .map(|field| self.staged_value(field).unwrap_or_else(|| field.value.clone()));
-        visible(ctx, "communication_toggle", communication_value.is_some());
-        visible(ctx, "communication_max", communication_value.is_some());
-        btn_text(ctx, "communication_max", t("communication_max_selected"));
-        if let Some(value) = communication_value {
-            btn_text(ctx, "communication_toggle", t(if value.is_null() { "communication_add_region" }
-                else { "communication_remove_region" }));
-        }
-
-        let show_summary = has_detail && self.kind == RecordKind::Athlete && section == Section::Stats;
-        for (i, group) in SUMMARY_SECTIONS.iter().enumerate() {
-            let heading = format!("summary_heading_{i}");
-            let node = format!("summary_value_{i}");
-            visible(ctx, &heading, show_summary);
-            visible(ctx, &node, show_summary);
-            if let Some(detail) = self.browse.detail.as_ref().filter(|_| show_summary) {
-                text(ctx, &heading, t(group.key()));
-                let values: Vec<String> = detail.fields.iter()
-                    .filter(|field| field.section == *group && !field.value.is_null())
-                    .filter(|field| *group != Section::Contracts || matches!(field.key.as_str(), crate::records::WAGE_KEY | "contract.end_date"))
-                    .filter(|field| *group != Section::Languages || field.value.as_i64().unwrap_or_default() > 0)
-                    .take(3)
-                    .map(|field| format!("{} {}", locale.field_label(&field.label), display_field(locale, &field.key, &field.value)))
-                    .collect();
-                let summary = if values.is_empty() && *group == Section::Contracts {
-                    t("no_contract").to_owned()
-                } else { values.join(" · ") };
-                text(ctx, &node, &summary);
-            }
-        }
-
-        let tags = has_detail && section == Section::Stats && self.kind == RecordKind::Athlete;
-        let tag_writable = tags && allow_actions && self.workspace.is_some() && ctx.save_can_write();
-        visible(ctx, "tag_label", tag_writable);
-        visible(ctx, "tag_input", tag_writable);
-        visible(ctx, "save_tag", tag_writable);
-        visible(ctx, "clear_tag", tag_writable && self.current_tag().is_some());
-        text(ctx, "tag_label", t("player_tag"));
-        btn_text(ctx, "save_tag", t("save_tag"));
-        btn_text(ctx, "clear_tag", t("clear_tag"));
-
-        for row in 0..FIELD_ROWS {
-            let standard_node = format!("field_{row}");
-            let mastery_node = format!("mastery_field_{row}");
-            let mastery_check = format!("mastery_check_{row}");
-            for (column, key) in ["field_heading", "current", "proposed"].into_iter().enumerate() {
-                if row == 0 || row == 6 {
-                    let header = format!("field_header_{}_{}", row / 6, column);
-                    visible(ctx, &header, has_detail && !mastery && fields > row);
-                    text(ctx, &header, t(key));
-                }
-            }
-            let field = has_detail.then(|| self.field_at(row)).flatten();
-            visible(ctx, &standard_node, field.is_some() && !mastery);
-            visible(ctx, &mastery_node, field.is_some() && mastery);
-            visible(ctx, &mastery_check, mastery && allow_actions && field.is_some_and(|field| field.editable));
-            if let Some(field) = field {
-                let marker = if self.browse.active_field.as_deref() == Some(field.key.as_str()) { "› " } else { "" };
-                let label = locale.field_label(&field.label);
-                let mut value = display_field(locale, &field.key, &field.value);
-                if field.section == Section::Traits {
-                    if let Some(points) = field.value.as_i64() {
-                        value = format!("{value} · {}", t(if trait_active(points) { "active" } else { "inactive" }));
-                    }
-                }
-                let proposal = self.staged_value(field)
-                    .map(|value| display_field(locale, &field.key, &value));
-                if mastery {
-                    let shown = proposal.as_ref().map_or(value.clone(), |next| format!("{value} → {next}"));
-                    btn_text(ctx, &mastery_node, &format!("{marker}{label} · {shown}"));
-                } else {
-                    btn_text(ctx, &standard_node, &short(&label, 29));
-                    text(ctx, &format!("{standard_node}.current"), &value);
-                    text(ctx, &format!("{standard_node}.pending"), proposal.as_deref().unwrap_or("—"));
-                    highlight(ctx, &standard_node, !marker.is_empty());
-                }
-                if mastery {
-                    btn_text(ctx, &mastery_check, if self.browse.checked_mastery.contains(&field.key) { "✓" } else { "+" });
-                }
-            }
-        }
-        let selected_region = active.and_then(|field| {
-            let id = crate::communication::region_for_key(&field.key)?;
-            let communication = self.browse.detail.as_ref()?.communication.as_ref()?;
-            let region = communication.regions.iter().find(|region| region.id == id);
-            let state = if communication.native_region == Some(id) {
-                "communication_native"
-            } else if region.is_some_and(|region| region.learned) {
-                "communication_language_learned"
-            } else {
-                "communication_language_available"
-            };
-            Some((state, region.and_then(|region| region.pending_xp)))
-        });
-        visible(ctx, "communication_region_state", selected_region.is_some());
-        if let Some((state, _)) = selected_region {
-            text(ctx, "communication_region_state", t(state));
-        }
-        if let Some(field) = active {
-            let current_label = if field.section == Section::Languages { "communication_proficiency" }
-                else { "current" };
-            text(ctx, "current", &format!("{} · {}", t(current_label),
-                short(&display_field(locale, &field.key, &field.value), 28)));
-            let pending_xp = selected_region.and_then(|(_, xp)| xp);
-            let proposal = match (field.section, field.min, field.max) {
-                (Section::Languages, _, _) => format!("{} · {}", t("communication_pending_xp"),
-                    pending_xp.map_or_else(|| "—".into(), |xp| locale.format_integer(xp))),
-                _ if choice => self.staged_value(field).map_or_else(String::new, |value| {
-                    format!("{} · {}", t("proposed"), display_field(locale, &field.key, &value))
-                }),
-                _ if optional_bonus(&field.key) => t("contract_bonus_amount").to_owned(),
-                (_, Some(min), Some(max)) => format!("{} · {min}–{max}", t("proposed")),
-                _ if is_contract_date(&field.key) && editable => t("date_input_hint").to_owned(),
-                _ => t("proposed").to_owned(),
-            };
-            text(ctx, "proposed", &proposal);
-        }
-    }
-
-    fn draw_transfers(&self, ctx: &mut StableClient<'_>, shown: bool) {
-        let t = |key| self.locale.text(key);
-        for name in ["transfer_source", "transfer_destination"] {
-            visible(ctx, name, shown);
-        }
-        visible(ctx, "change_source", shown && self.transfer_source.is_some());
-        let fee_shown = shown && self.transfer_source.as_ref().is_some_and(|record| !record.free_agent);
-        visible(ctx, "fee_label", fee_shown);
-        visible(ctx, "transfer_fee", fee_shown);
-        visible(ctx, "transfer_note", shown && self.transfer_source.is_some());
-        let source = self.transfer_source.as_ref().map_or("—", |record| record.name.as_str());
-        let target = self.transfer_destination.as_ref().map_or("—", |record| record.name.as_str());
-        text(ctx, "transfer_source", &format!("{} · {}", t("source_player"), source));
-        text(ctx, "transfer_destination", &format!("{} · {}", t("destination_team"), target));
-        text(ctx, "fee_label", t("field.contract.transfer_fee"));
-        text(ctx, "transfer_note", t(if fee_shown { "transfer_fee_note" } else { "transfer_fair_salary" }));
-    }
-
-    fn draw_economy(&self, ctx: &mut StableClient<'_>, shown: bool) {
-        let t = |key| self.locale.text(key);
-        for name in ["min_label", "minimum", "max_label", "maximum", "wage_intro", "wage_limit", "wage_scope"] {
-            visible(ctx, name, shown);
-        }
-        visible(ctx, "economy_scope", shown);
-        btn_text(ctx, "economy_scope", &scope_label(self.locale, self.wage_scope,
-            self.scope(self.wage_scope, true).as_ref()));
-        text(ctx, "wage_scope", t("salary_scope"));
-        text(ctx, "min_label", t("minimum"));
-        text(ctx, "max_label", t("maximum"));
-        text(ctx, "wage_intro", t("salary_intro"));
-        text(ctx, "wage_limit", t("negotiation_limits_unavailable"));
-        visible(ctx, "signing_policy_status", shown);
-        visible(ctx, "signing_policy_help", shown);
-        visible(ctx, "save_signing_policy", shown && self.pending.is_none());
-        visible(ctx, "clear_signing_policy", shown && self.signing_policy.is_some() && self.pending.is_none());
-        btn_text(ctx, "save_signing_policy", t("save_signing_policy"));
-        btn_text(ctx, "clear_signing_policy", t("clear_signing_policy"));
-        text(ctx, "signing_policy_help", t("signing_policy_help"));
-        let limit = |value: Option<i64>| value.map_or_else(|| "—".into(), |value| self.locale.format_integer(value));
-        let caption = match self.signing_policy {
-            Some(policy) => format!("{}  ·  {} {}  /  {} {}", t("signing_policy"),
-                t("minimum"), limit(policy.min), t("maximum"), limit(policy.max)),
-            None => format!("{}  ·  {}", t("signing_policy"), t("disabled")),
-        };
-        text(ctx, "signing_policy_status", &caption);
-    }
-
-    fn draw_performance(&self, ctx: &mut StableClient<'_>, shown: bool) {
-        let locale = self.locale;
-        let t = |key| locale.text(key);
-        let status = self.performance.as_ref().filter(|_| shown);
-        let allowed = status.is_some_and(|status| status.state == PresetState::On ||
-            (status.state == PresetState::Off && !status.changes.is_empty()));
-        visible(ctx, "perf_state", shown);
-        visible(ctx, "perf_note", shown);
-        visible(ctx, "performance_preview", allowed && !self.performance_review);
-        visible(ctx, "performance_apply", allowed && self.performance_review);
-        let state = status.map_or("perf_unavailable", |status| match status.state {
-            PresetState::Off => "performance_off",
-            PresetState::On => "performance_on",
-            PresetState::PendingEnable => "performance_pending_enable",
-            PresetState::PendingRestore => "performance_pending_restore",
-        });
-        text(ctx, "perf_state", t(state));
-        if let Some(status) = status {
-            let key = if status.state == PresetState::On { "performance_restore" }
-                else { "performance_enable" };
-            btn_text(ctx, "performance_apply", t(key));
-            let note = if let Some(error) = status.last_error {
-                t(error.message_key()).to_owned()
-            } else if status.preserved > 0 {
-                format!("{} · {}", t("performance_preserved"), status.preserved)
-            } else {
-                t("performance_restart").to_owned()
-            };
-            text(ctx, "perf_note", &note);
-        } else {
-            text(ctx, "perf_note", "");
-        }
-        for index in 0..5 {
-            let node = format!("perf_change_{index}");
-            let change = status.filter(|_| self.performance_review)
-                .and_then(|status| status.changes.get(index));
-            visible(ctx, &node, change.is_some());
-            if let Some(change) = change {
-                text(ctx, &node, &format!("{} · {} → {}", t(change.field.label_key()),
-                    display_preset(locale, change.field, &change.before), display_preset(locale, change.field, &change.after)));
-            }
-        }
-    }
-
-    fn draw_review(&self, ctx: &mut StableClient<'_>) {
-        let locale = self.locale;
-        let t = |key| locale.text(key);
-        let review = self.review.as_ref();
-        for name in ["review_page", "review_prev", "review_next"] { visible(ctx, name, review.is_some()); }
-        if let Some(review) = review {
-            text(ctx, "detail_title", t("review_changes"));
-            text(ctx, "detail_hint", &format!("{} · {}    {} · {}",
-                t("reviewed_records"), locale.format_integer(review.affected as i64),
-                t("reviewed_changes"), locale.format_integer(review.total as i64)));
-            text(ctx, "review_page", &format!("{} {} / {}", t("page"), review.page + 1, review.pages.max(1)));
-        }
-        for row in 0..PREVIEW_PAGE_SIZE {
-            let change = review.and_then(|review| review.changes.get(row));
-            let node = format!("change_{row}");
-            visible(ctx, &node, change.is_some());
-            if let Some(change) = change {
-                let label = locale.field_label(&change.label);
-                let summary = if change.before.is_null() && change.after.is_null() {
-                    label.into_owned()
-                } else {
-                    let old = display_field(locale, &change.label, &change.before);
-                    let proposed = display_field(locale, &change.label, &change.after);
-                    format!("{} · {label}   {old} → {proposed}", change.name)
-                };
-                text(ctx, &node, &short(&summary, 81));
-            }
-        }
+fn review_notice(label: &str) -> Option<&'static str> {
+    match label {
+        "accept_offer" => Some("accept_offer_notice"),
+        "clear_cooldown" => Some("clear_cooldown_notice"),
+        "release_contract" => Some("release_notice"),
+        "transfer_scout" => Some("transfer_scout_notice"),
+        "transfer_analyst" => Some("transfer_analyst_notice"),
+        "transfer_training_coach" => Some("transfer_training_coach_notice"),
+        _ => None,
     }
 }
 
@@ -2632,31 +2488,34 @@ fn section_tab_key(section: Section) -> &'static str {
 fn scope_label(locale: Locale, choice: ScopeChoice, scope: Option<&EditScope>) -> String {
     let name = locale.text(choice.label());
     match scope {
-        Some(EditScope::Ids(ids)) if choice == ScopeChoice::Selected => format!("{name} · {}", ids.len()),
+        Some(EditScope::Ids(ids)) if choice == ScopeChoice::Selected => {
+            format!("{name} · {}", ids.len())
+        }
         Some(EditScope::Roster(team)) => format!("{name} · #{team}"),
         _ => name.to_owned(),
     }
 }
 
 fn region_label(locale: Locale, region: RecordId) -> String {
-    locale.field_label(&format!("field.language.{region}")).into_owned()
+    locale
+        .field_label(&format!("field.language.{region}"))
+        .into_owned()
 }
 
-fn read_filters(ctx: &StableClient<'_>, draft: &BrowseFilters) -> Result<BrowseFilters, ()> {
-    fn optional<T: std::str::FromStr>(ctx: &StableClient<'_>, node: &str) -> Result<Option<T>, ()> {
-        let text = get_input(ctx, node);
+fn parse_filters(draft: &BrowseFilters, fields: [String; 6]) -> Result<BrowseFilters, ()> {
+    fn optional<T: std::str::FromStr>(text: &str) -> Result<Option<T>, ()> {
         if text.trim().is_empty() {
             return Ok(None);
         }
         text.trim().parse().map(Some).map_err(|_| ())
     }
     let filters = BrowseFilters {
-        team: optional(ctx, "filter_team")?,
-        region: optional(ctx, "filter_region")?,
-        age_min: optional(ctx, "filter_age_min")?,
-        age_max: optional(ctx, "filter_age_max")?,
-        potential_min: optional(ctx, "filter_potential_min")?,
-        potential_max: optional(ctx, "filter_potential_max")?,
+        team: optional(&fields[0])?,
+        region: optional(&fields[1])?,
+        age_min: optional(&fields[2])?,
+        age_max: optional(&fields[3])?,
+        potential_min: optional(&fields[4])?,
+        potential_max: optional(&fields[5])?,
         ..draft.clone()
     };
     let invalid = |min: Option<i64>, max: Option<i64>| {
@@ -2664,7 +2523,9 @@ fn read_filters(ctx: &StableClient<'_>, draft: &BrowseFilters) -> Result<BrowseF
             || min.is_some_and(|value| value < 0)
             || max.is_some_and(|value| value < 0)
     };
-    if invalid(filters.age_min, filters.age_max) || invalid(filters.potential_min, filters.potential_max) {
+    if invalid(filters.age_min, filters.age_max)
+        || invalid(filters.potential_min, filters.potential_max)
+    {
         return Err(());
     }
     Ok(filters)
@@ -2675,19 +2536,49 @@ fn date_only(value: &str) -> &str {
 }
 
 fn is_contract_date(key: &str) -> bool {
-    matches!(key.strip_prefix("field.").unwrap_or(key), "contract.start_date" | "contract.end_date")
+    matches!(
+        key.strip_prefix("field.").unwrap_or(key),
+        "contract.start_date" | "contract.end_date"
+    )
 }
 
 fn field_input_value(field: &Field, value: &Value) -> String {
     if is_contract_date(&field.key) {
-        if let Some(raw) = value.as_str() { return date_only(raw).to_owned(); }
+        if let Some(raw) = value.as_str() {
+            return date_only(raw).to_owned();
+        }
     }
-    if value.is_null() { String::new() } else { input_value(value) }
+    if value.is_null() {
+        String::new()
+    } else {
+        input_value(value)
+    }
+}
+
+// If currency rounding would hide a real change, preserve the two exact
+// decimal representations in both review and confirmation.
+fn change_values(locale: Locale, change: &Change) -> (String, String) {
+    if change.label == "release_contract" {
+        return (display_field(locale, &change.label, &change.before), locale.text("no_contract").to_owned());
+    }
+    field_pair(locale, &change.label, &change.before, &change.after)
+}
+
+fn field_pair(locale: Locale, key: &str, before: &Value, after: &Value) -> (String, String) {
+    let old = display_field(locale, key, before);
+    let new = display_field(locale, key, after);
+    if old == new && before != after && before.is_number() && after.is_number() {
+        (before.to_string(), after.to_string())
+    } else {
+        (old, new)
+    }
 }
 
 fn display_field(locale: Locale, key: &str, value: &Value) -> String {
     if is_contract_date(key) {
-        if let Some(raw) = value.as_str() { return locale.format_date(date_only(raw)).into_owned(); }
+        if let Some(raw) = value.as_str() {
+            return locale.format_date(date_only(raw)).into_owned();
+        }
     }
     display_value(locale, value)
 }
@@ -2757,7 +2648,10 @@ fn parse_value(field: &Field, raw: &str) -> Option<Value> {
                 .then(|| Value::String(raw.to_owned()))
         }
         Value::Bool(_) => raw.parse::<bool>().ok().map(Value::Bool),
-        Value::Null if field.section == Section::Languages || crate::economy::BonusClause::for_key(&field.key).is_some() => {
+        Value::Null
+            if field.section == Section::Languages
+                || crate::economy::BonusClause::for_key(&field.key).is_some() =>
+        {
             let value = raw.parse::<i64>().ok()?;
             let (min, max) = (field.min?, field.max?);
             (min..=max).contains(&value).then(|| Value::from(value))
@@ -2807,6 +2701,17 @@ fn display_preset(locale: Locale, field: PresetField, value: &Value) -> String {
     display_value(locale, value)
 }
 
+fn detail_heading(locale: Locale, name: &str, retirement: Option<u16>, width: usize) -> String {
+    let Some(year) = retirement else {
+        return short(name, width);
+    };
+    let note = locale
+        .text("retiring_year")
+        .replace("{year}", &year.to_string());
+    let room = width.saturating_sub(note.chars().count() + 4);
+    format!("{} · {note}", short(name, room))
+}
+
 fn short(value: &str, n: usize) -> String {
     let mut characters = value.chars().map(|c| if c.is_control() { ' ' } else { c });
     let mut clipped: String = characters.by_ref().take(n).collect();
@@ -2814,39 +2719,6 @@ fn short(value: &str, n: usize) -> String {
         clipped.push('…');
     }
     clipped
-}
-
-fn path(name: &str) -> String {
-    format!("{PANEL}.{name}")
-}
-
-fn text(ctx: &mut StableClient<'_>, name: &str, value: &str) {
-    ctx.ui_set_text(&path(name), value);
-}
-
-fn btn_text(ctx: &mut StableClient<'_>, name: &str, value: &str) {
-    text(ctx, &format!("{name}.caption"), value);
-}
-
-fn visible(ctx: &mut StableClient<'_>, name: &str, visible: bool) {
-    ctx.ui_set_visible(&path(name), visible);
-}
-
-fn highlight(ctx: &mut StableClient<'_>, name: &str, selected: bool) {
-    let source = if selected {
-        "btn: { color: #52c6b5ff; back_color: #23403fff; }"
-    } else {
-        "btn: { color: #303a4aff; back_color: #171e2aff; }"
-    };
-    ctx.ui_set_properties(&path(name), source);
-}
-
-fn get_input(ctx: &StableClient<'_>, name: &str) -> String {
-    ctx.ui_text_edit_text(&path(name)).unwrap_or_default()
-}
-
-fn set_input(ctx: &mut StableClient<'_>, name: &str, value: &str) {
-    ctx.ui_set_text_edit_text(&path(name), value);
 }
 
 pub(crate) fn label(
@@ -2857,17 +2729,32 @@ pub(crate) fn label(
     color: &str,
     center: bool,
 ) {
+    type_label(source, name, rect, size, color, center, false)
+}
+
+// The game supplies the bold font set. Native text inputs keep the editor's
+// regular multilingual fallback chain and their original input metrics.
+fn type_label(
+    source: &mut String, name: &str, rect: (usize, usize, usize, usize),
+    size: usize, color: &str, center: bool, emphasis: bool,
+) {
+    let font = if emphasis { "asset/game_editor/font/all_bold" } else { EDITOR_FONT };
     let (x, y, w, h) = rect;
     let align = if center { "Center" } else { "Left" };
     let _ = write!(
         source,
-        "#{}:label {{ x: {x}px; y: {y}px; width: {w}px; height: {h}px; text: \"\"; font: \"{EDITOR_FONT}\"; size: {size}; color: {color}; align_x: {align}; align_y: Center; line_height: {}; ignore_event: true; }}",
+        "#{}:label {{ x: {x}px; y: {y}px; width: {w}px; height: {h}px; text: \"\"; font: \"{font}\"; size: {size}; color: {color}; align_x: {align}; align_y: Center; line_height: {}; ignore_event: true; }}",
         name,
         size + 2
     );
 }
 
-pub(crate) fn button(source: &mut String, name: &str, rect: (usize, usize, usize, usize), primary: bool) {
+pub(crate) fn button(
+    source: &mut String,
+    name: &str,
+    rect: (usize, usize, usize, usize),
+    primary: bool,
+) {
     let (x, y, w, h) = rect;
     let _ = write!(
         source,
@@ -2881,277 +2768,58 @@ pub(crate) fn button(source: &mut String, name: &str, rect: (usize, usize, usize
             active: { btn: { color: #a7d3cfff; back_color: #21454fff; } }",
         );
     }
-    let field_row = name.strip_prefix("field_").is_some_and(|suffix| suffix.parse::<usize>().is_ok());
-    let row_label = field_row || name.starts_with("record_") || name.starts_with("comparison_record_")
-        || name.starts_with("mastery_field_");
-    let caption_width = if field_row { w - 2 * (w / 5) } else { w };
-    label(source, "caption", (8, 0, caption_width.saturating_sub(12), h),
-        if row_label || w < 115 { 15 } else { 16 }, "#edf1f6ff", !row_label);
+    label(
+        source,
+        "caption",
+        (8, 0, w.saturating_sub(12), h),
+        if w < 115 { 15 } else { 16 },
+        "#edf1f6ff",
+        true,
+    );
     source.push('}');
-}
-
-fn input(source: &mut String, name: &str, rect: (usize, usize, usize, usize)) {
-    let (x, y, w, h) = rect;
-    let _ = write!(
-        source,
-        "#{}:text_edit {{ @\"asset/base/style/main#text_edit\"; x: {x}px; y: {y}px; width: {w}px; height: {h}px; font: \"{EDITOR_FONT}\"; size: 17; align_y: Center; padding: {{ left: 10px; right: 10px; }} }}",
-        name
-    );
-}
-
-fn slab(
-    source: &mut String,
-    name: &str,
-    rect: (usize, usize, usize, usize),
-    color: &str,
-    radius: usize,
-) {
-    let (x, y, w, h) = rect;
-    let _ = write!(
-        source,
-        "#{}:color {{ x: {x}px; y: {y}px; width: {w}px; height: {h}px; color: {color}; rounding: Uniform {{ rounding: {radius}; }} ignore_event: true; }}",
-        name
-    );
-}
-
-fn layout(width: usize, height: usize, page_size: usize) -> String {
-    let mut source = String::from(
-        r#"
-tfm2_game_editor:empty {
-    width: 100%;
-    height: 100%;
-    visible: false;
-    #shade:color_icon_button {
-        width: 100%;
-        height: 100%;
-        btn: { color: #090c16ba; }
-    }
-    #panel:color {
-        width: 1060px;
-        height: 692px;
-        anchor_x: 0.5;
-        anchor_y: 0.5;
-        pivot_x: 0.5;
-        pivot_y: 0.5;
-        color: #121722ff;
-        rounding: Uniform { rounding: 18; }
-"#,
-    );
-    source = source.replace("width: 1060px;", &format!("width: {width}px;"));
-    source = source.replace("height: 692px;", &format!("height: {height}px;"));
-    let extra = width - 1060;
-    let vertical = height - 692;
-    let text_color = "#ecf2f8ff";
-    let muted = "#b0c1d1ff";
-    slab(&mut source, "rule", (24, 99, 1012 + extra, 2), "#354252ff", 1);
-    slab(&mut source, "browser_background", (24, 112, 334, 522 + vertical), "#171e2aff", 12);
-    slab(&mut source, "detail_background", (374, 112, 662 + extra, 522 + vertical), "#1a2230ff", 12);
-    label(&mut source, "title", (24, 12, 410, 38), 27, text_color, false);
-    button(&mut source, "resize", (694 + extra, 15, 132, 32), false);
-    button(&mut source, "locale", (832 + extra, 15, 144, 32), false);
-    button(&mut source, "close", (982 + extra, 15, 55, 32), false);
-    for index in 0..AREAS.len() {
-        button(&mut source, &format!("route_{index}"), (24 + index * 132, 56, 125, 34), false);
-    }
-
-    for (index, name) in ["search_players", "search_staff", "search_teams"].into_iter().enumerate() {
-        button(&mut source, name, (39 + index * 103, 122, 98, 28), false);
-    }
-    label(&mut source, "filter_summary", (39, 122, 303, 28), 15, muted, false);
-    input(&mut source, "query", (39, 157, 212, 31));
-    button(&mut source, "search", (257, 157, 85, 31), true);
-    button(&mut source, "filter", (39, 194, 119, 29), false);
-    button(&mut source, "sort", (165, 194, 177, 29), false);
-    for row in 0..page_size {
-        let y = 233 + row * 24;
-        button(&mut source, &format!("record_{row}"), (39, y, 265, 23), false);
-        button(&mut source, &format!("select_{row}"), (310, y, 32, 23), false);
-    }
-    button(&mut source, "prev", (39, 541 + vertical, 36, 30), false);
-    label(&mut source, "list_page", (80, 541 + vertical, 221, 30), 15, muted, true);
-    button(&mut source, "next", (306, 541 + vertical, 36, 30), false);
-    label(&mut source, "selected_count", (39, 574 + vertical, 303, 23), 15, muted, false);
-    button(&mut source, "select_page", (39, 600 + vertical, 150, 27), false);
-    button(&mut source, "clear", (195, 600 + vertical, 147, 27), false);
-    label(&mut source, "browser_prompt", (39, 142, 306, 118), 17, muted, false);
-
-    label(&mut source, "filter_heading", (39, 124, 303, 32), 20, text_color, false);
-    for (index, name) in ["filter_team", "filter_region", "filter_age_min", "filter_age_max",
-        "filter_potential_min", "filter_potential_max"].into_iter().enumerate()
-    {
-        let x = 39 + (index % 2) * 153;
-        let y = 170 + (index / 2) * 74;
-        label(&mut source, &format!("{name}_label"), (x, y, 144, 24), 15, muted, false);
-        input(&mut source, name, (x, y + 25, 144, 34));
-    }
-    button(&mut source, "filter_position", (39, 400, 303, 35), false);
-    button(&mut source, "filter_free", (39, 444, 303, 35), false);
-    button(&mut source, "reset_filters", (39, 506, 147, 33), false);
-    button(&mut source, "apply_filters", (195, 506, 147, 33), true);
-
-    button(&mut source, "browse_roster_teams", (440, 15, 195, 32), false);
-    label(&mut source, "roster_picker_hint", (391, 205, 625, 38), 16, muted, false);
-    label(&mut source, "columns_caption", (39, 235, 295, 24), 15, muted, false);
-    for index in 0..COMPARISON_COLUMNS.len() {
-        button(&mut source, &format!("column_{index}"), (39, 264 + index * 32, 303, 28), false);
-    }
-    button(&mut source, "reset_columns", (39, 490, 303, 29), false);
-    label(&mut source, "detail_title", (391, 119, 626, 32), 23, text_color, false);
-    label(&mut source, "detail_hint", (391, 152, 626, 27), 15, muted, false);
-    for index in 0..SECTION_TABS {
-        button(&mut source, &format!("section_{index}"),
-            (391 + (index % 4) * 156, 184 + (index / 4) * 30, 151, 27), false);
-    }
-    button(&mut source, "scope", (391, 248, 222, 29), false);
-    button(&mut source, "mastery_subset", (623, 248, 180, 29), false);
-    button(&mut source, "transfer", (823, 248, 195, 29), false);
-    button(&mut source, "use_roster", (823, 248, 195, 29), false);
-    label(&mut source, "empty_fields", (396, 290, 605, 34), 17, muted, false);
-    let summary_width = if extra >= 320 { extra.min(490) } else { 0 };
-    let field_width = (621 + extra - summary_width) / 2;
-    for (i, _) in SUMMARY_SECTIONS.iter().enumerate() {
-        if summary_width > 0 {
-            let x = width - summary_width - 27;
-            let y = 283 + 69 * i;
-            label(&mut source, &format!("summary_heading_{i}"), (x, y, summary_width - 20, 22), 15, muted, false);
-            label(&mut source, &format!("summary_value_{i}"), (x, y + 22, summary_width - 20, 43), 16, text_color, false);
-        }
-    }
-    for group in 0..2 {
-        let x = 391 + group * (field_width + 5);
-        let value_width = field_width / 5;
-        let name_width = field_width - 2 * value_width;
-        for (column, (left, size)) in [(0, name_width), (name_width, value_width),
-            (name_width + value_width, value_width)].into_iter().enumerate() {
-            label(&mut source, &format!("field_header_{group}_{column}"), (x + left + 4, 278, size - 8, 23),
-                14, muted, column != 0);
-        }
-        for row in 0..6 {
-            let id = group * 6 + row;
-            let y = 302 + row * 26;
-            let rect = (x, y, field_width, 24);
-            button(&mut source, &format!("field_{id}"), rect, false);
-            source.truncate(source.len() - 1);
-            label(&mut source, "current", (name_width, 0, value_width, 24), 15, text_color, true);
-            label(&mut source, "pending", (name_width + value_width, 0, value_width, 24), 15, "#7ae0ceff", true);
-            source.push('}');
-            button(&mut source, &format!("mastery_field_{id}"), (x, y, field_width - 38, 24), false);
-            button(&mut source, &format!("mastery_check_{id}"), (x + field_width - 34, y, 34, 24), false);
-        }
-    }
-
-    button(&mut source, "mastery_clear", (823, 248, 195, 29), false);
-    button(&mut source, "next_field_choice", (391, 546, 348, 31), false);
-    button(&mut source, "show_comparison", (433, 14, 190, 32), false);
-    label(&mut source, "tag_label", (391, 466, 94, 22), 14, muted, false);
-    input(&mut source, "tag_input", (489, 466, 165, 22));
-    button(&mut source, "save_tag", (660, 466, 160, 22), false);
-    button(&mut source, "clear_tag", (825, 466, 193, 22), false);
-
-    // Widen each comparison column as the editor gains horizontal space.
-    let step = extra / (COMPARISON_COLUMNS.len() + 1);
-    label(&mut source, "scout_filters", (391, 155, 625 + extra, 26), 15, "#8ad7c9ff", false);
-    let name_width = 124 + step;
-    button(&mut source, "comparison_name", (391, 185, name_width - 4, 24), false);
-    let mut x = 391 + name_width;
-    for (index, &(_, base_width, sort)) in COMPARISON_COLUMNS.iter().enumerate() {
-        let w = base_width + step;
-        let header = format!("comparison_header_{index}");
-        if sort.is_some() {
-            button(&mut source, &header, (x, 185, w - 4, 24), false);
-        } else {
-            label(&mut source, &header, (x, 185, w - 4, 24), 14, muted, false);
-        }
-        for row in 0..page_size {
-            label(&mut source, &format!("comparison_cell_{row}_{index}"), (x, 213 + row * 24, w - 4, 23), 15, text_color, index >= 2);
-        }
-        x += w;
-    }
-    for row in 0..page_size {
-        let y = 213 + row * 24;
-        button(&mut source, &format!("comparison_record_{row}"), (391, y, name_width - 4, 23), false);
-        button(&mut source, &format!("comparison_select_{row}"), (983 + extra, y, 35, 23), false);
-    }
-    label(&mut source, "saved_lists", (391, 507 + vertical, 540, 24), 16, muted, false);
-    for (index, name) in ["choose_list", "use_list", "clear_list_filter", "delete_list"].into_iter().enumerate() {
-        button(&mut source, name, (391 + index * 157, 537 + vertical, 153, 30), false);
-    }
-    label(&mut source, "list_name_label", (391, 582 + vertical, 115, 32), 15, muted, false);
-    input(&mut source, "list_name", (510, 582 + vertical, 275, 32));
-    button(&mut source, "save_list", (793, 582 + vertical, 225, 32), true);
-    button(&mut source, "fields_prev", (391, 490, 36, 25), false);
-    label(&mut source, "field_page", (432, 490, 120, 25), 14, muted, true);
-    button(&mut source, "fields_next", (557, 490, 36, 25), false);
-    label(&mut source, "trait_axis", (600, 484, 418, 32), 14, muted, false);
-    label(&mut source, "communication_region_state", (391, 485, 625, 29), 15, muted, false);
-    label(&mut source, "current", (391, 518, 241, 24), 15, text_color, false);
-    label(&mut source, "proposed", (642, 518, 376, 24), 15, muted, false);
-    input(&mut source, "value", (391, 546, 210, 31));
-    button(&mut source, "stage", (610, 546, 129, 31), true);
-    button(&mut source, "trait_toggle", (748, 546, 145, 31), false);
-    button(&mut source, "trait_clear", (899, 546, 119, 31), false);
-    button(&mut source, "communication_toggle", (748, 546, 151, 31), false);
-    button(&mut source, "communication_max", (905, 546, 113, 31), false);
-    button(&mut source, "bulk", (748, 546, 270, 31), false);
-    label(&mut source, "batch_value_label", (391, 581, 240, 15), 13, muted, false);
-    input(&mut source, "batch_value", (391, 598, 117, 29));
-    button(&mut source, "set_all", (514, 598, 163, 29), false);
-    button(&mut source, "max_all", (683, 598, 160, 29), true);
-    button(&mut source, "adjust_all", (849, 598, 169, 29), false);
-    button(&mut source, "reset_scope", (849, 578, 169, 19), false);
-
-    label(&mut source, "transfer_source", (391, 200, 616, 30), 18, text_color, false);
-    label(&mut source, "transfer_destination", (391, 244, 616, 30), 18, text_color, false);
-    button(&mut source, "change_source", (391, 290, 204, 33), false);
-    label(&mut source, "fee_label", (391, 340, 616, 27), 17, text_color, false);
-    input(&mut source, "transfer_fee", (391, 371, 265, 36));
-    label(&mut source, "transfer_note", (391, 415, 616, 50), 15, muted, false);
-
-    label(&mut source, "wage_intro", (391, 194, 616, 48), 17, text_color, false);
-    label(&mut source, "wage_limit", (391, 242, 616, 46), 16, muted, false);
-    label(&mut source, "wage_scope", (391, 292, 616, 27), 16, muted, false);
-    button(&mut source, "economy_scope", (391, 321, 308, 34), false);
-    label(&mut source, "min_label", (391, 373, 300, 28), 17, text_color, false);
-    label(&mut source, "max_label", (710, 373, 300, 28), 17, text_color, false);
-    input(&mut source, "minimum", (391, 405, 298, 36));
-    input(&mut source, "maximum", (710, 405, 298, 36));
-
-    label(&mut source, "signing_policy_status", (391, 454, 625 + extra, 27), 17, text_color, false);
-    label(&mut source, "signing_policy_help", (391, 482, 625 + extra, 54), 15, muted, false);
-    button(&mut source, "save_signing_policy", (391, 543, 285, 34), false);
-    button(&mut source, "clear_signing_policy", (686, 543, 242, 34), false);
-
-    label(&mut source, "perf_state", (391, 208, 616, 34), 21, text_color, false);
-    label(&mut source, "perf_note", (391, 250, 616, 65), 16, muted, false);
-    for row in 0..5 {
-        label(&mut source, &format!("perf_change_{row}"), (391, 325 + 30 * row, 616, 28),
-            17, text_color, false);
-    }
-    button(&mut source, "performance_preview", (391, 504, 253, 37), true);
-    button(&mut source, "performance_apply", (391, 504, 253, 37), true);
-
-    for row in 0..PREVIEW_PAGE_SIZE {
-        label(&mut source, &format!("change_{row}"), (391, 188 + row * 25, 625, 23),
-            15, text_color, false);
-    }
-    button(&mut source, "review_prev", (391, 595, 38, 30), false);
-    label(&mut source, "review_page", (434, 595, 160, 30), 15, muted, true);
-    button(&mut source, "review_next", (599, 595, 38, 30), false);
-
-    label(&mut source, "status", (24, 642 + vertical, 629 + extra, 38), 15, muted, false);
-    button(&mut source, "undo", (666 + extra, 642 + vertical, 170, 37), false);
-    button(&mut source, "cancel", (666 + extra, 642 + vertical, 170, 37), false);
-    button(&mut source, "refresh", (843 + extra, 642 + vertical, 91, 37), false);
-    button(&mut source, "preview", (941 + extra, 642 + vertical, 95, 37), true);
-    button(&mut source, "apply", (941 + extra, 642 + vertical, 95, 37), true);
-    source.push_str("}}");
-    source
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn batch_button_clears_the_context_tools_at_all_panel_sizes() {
+        roster_view::studio::check_layout();
+    }
+
+    #[test]
+    fn retirement_heading_preserves_year_in_each_language_and_shortens_long_names() {
+        for locale in Locale::ALL {
+            let normal = detail_heading(locale, "Capi", None, 31);
+            assert_eq!(normal, "Capi");
+            let title = detail_heading(locale, &"Á".repeat(60), Some(2027), 31);
+            assert!(title.contains("2027") && title.contains('…'));
+            assert!(title.chars().count() <= 31);
+            assert!(!title.contains("retiring_year") && !title.contains('{'));
+        }
+    }
+
+    #[test]
+    fn staff_review_explains_assignments_in_every_language() {
+        for label in [
+            "transfer_scout",
+            "transfer_analyst",
+            "transfer_training_coach",
+        ] {
+            let notice = review_notice(label).expect("staff role guidance");
+            for locale in Locale::ALL {
+                for key in [label, notice, "staff_move_note"] {
+                    assert_ne!(locale.text(key), key);
+                    if locale != Locale::English {
+                        assert_ne!(locale.text(key), Locale::English.text(key));
+                    }
+                }
+            }
+        }
+        assert_eq!(review_notice("transfer"), None);
+    }
 
     fn trait_field(key: &str, value: i64) -> Field {
         Field {
@@ -3183,6 +2851,154 @@ mod tests {
         assert_eq!(parse_value(&wage, "-1"), None);
     }
 
+    fn focused_browser() -> Browser {
+        let summary = RecordSummary {
+            kind: RecordKind::Athlete,
+            id: 15,
+            name: "Player".into(),
+            subtitle: String::new(),
+            team_id: None,
+            region_id: None,
+            age: None,
+            rating: None,
+            potential: None,
+            salary: None,
+            contract_end: None,
+            positions: Vec::new(),
+            free_agent: false,
+        };
+        Browser {
+            records: vec![summary.clone()],
+            detail: Some(RecordDetail {
+                summary,
+                fields: vec![],
+                communication: None,
+                retirement_year: None,
+            }),
+            active_field: Some("mastery.test".into()),
+            checked_mastery: BTreeSet::from(["mastery.test".into()]),
+            mastery_subset: MasterySubset::Checked,
+            field_page: 2,
+            selection: BTreeSet::from([15, 22]),
+            ..Browser::default()
+        }
+    }
+
+    #[test]
+    fn clearing_an_empty_search_keeps_the_list_filters_sort_and_checks() {
+        let mut browser = Browser {
+            query: "tag:prospect".into(),
+            filters: BrowseFilters {
+                team: Some(4),
+                ids: Some([15].into()),
+                ..Default::default()
+            },
+            sort: BrowseSort::Potential,
+            active_saved_list: Some("Watch".into()),
+            selection: [15, 22].into(),
+            ..Browser::default()
+        };
+        assert!(!browser.clear_empty_query());
+        browser.loaded = true;
+        browser.total = 1;
+        assert!(!browser.clear_empty_query());
+        browser.total = 0;
+        assert!(browser.clear_empty_query());
+        assert!(!browser.clear_empty_query());
+        assert!(browser.query.is_empty());
+        assert_eq!(browser.filters.team, Some(4));
+        assert_eq!(browser.filters.ids, Some([15].into()));
+        assert_eq!(browser.active_saved_list.as_deref(), Some("Watch"));
+        assert_eq!(browser.selection, [15, 22].into());
+        assert_eq!(browser.sort, BrowseSort::Potential);
+    }
+
+    #[test]
+    fn empty_results_clear_the_edit_target_but_keep_cross_page_checks() {
+        let mut browser = focused_browser();
+        browser.records.clear();
+        browser.hidden_selected = 2;
+        assert!(browser.reconcile_detail());
+        assert!(browser.detail.is_none() && browser.active_field.is_none());
+        assert_eq!(browser.field_page, 0);
+        assert!(browser.checked_mastery.is_empty());
+        assert!(browser.mastery_subset == MasterySubset::All);
+        assert_eq!(browser.selection, BTreeSet::from([15, 22]));
+        assert_eq!(browser.hidden_selected, 2);
+        assert!(!browser.reconcile_detail());
+    }
+
+    #[test]
+    fn refresh_retains_visible_detail_only_for_the_same_kind_and_id() {
+        let mut browser = focused_browser();
+        browser.records[0].name = "New name".into();
+        assert!(!browser.reconcile_detail());
+        assert!(browser.active_field.is_some());
+        assert_eq!(browser.field_page, 2);
+        browser.records[0].id = 22;
+        assert!(browser.reconcile_detail());
+        let mut browser = focused_browser();
+        browser.records[0].kind = RecordKind::Staff;
+        assert!(browser.reconcile_detail());
+    }
+
+    #[test]
+    fn undo_confirmation_survives_detail_refresh() {
+        let mut state = State::default();
+        state.edit_status(EditOutcome::Applied(12));
+        assert_eq!(state.status_key, "success");
+        let pending = PendingKind::Detail(RecordKind::Athlete, 7, Some(EditOutcome::Undone(12)));
+        let PendingKind::Detail(_, _, Some(result)) = pending else {
+            panic!()
+        };
+        state.edit_status(result);
+        assert_eq!(state.status_key, "undo_success");
+        assert_eq!(state.status_message, "12");
+    }
+
+    #[test]
+    fn only_matching_reply_can_close_an_active_review() {
+        let mut state = State::default();
+        state.pending = Some(Pending {
+            kind: PendingKind::Apply,
+            elapsed_us: 0,
+            serial: 8,
+        });
+        state.review = Some(Review {
+            acknowledged: false,
+            kind: PreviewKind::Staged,
+            token: 4,
+            changes: vec![],
+            page: 0,
+            pages: 1,
+            total: 1,
+            affected: 1,
+        });
+        let edit = Edit {
+            kind: RecordKind::Athlete,
+            id: 7,
+            key: "stat.last_hit".into(),
+            before: json!(13),
+            after: json!(51),
+        };
+        state.staged.push(Draft {
+            name_at_stage: "Twin".into(),
+            edit,
+            section: Section::Stats,
+            team: Some(0),
+        });
+        state
+            .reviewed_drafts
+            .insert((RecordKind::Athlete, 7, "stat.last_hit".into()));
+        assert!(!state.accepts(7));
+        assert!(state.accepts(8));
+        state.request_failed("request_timeout");
+        assert!(!state.accepts(8));
+        assert!(state.review.is_none() && state.reviewed_drafts.is_empty());
+        assert_eq!(state.staged.len(), 1);
+        assert!(!state.status_message.is_empty());
+    }
+
     #[test]
     fn staged_playstyle_values_are_displayed_as_mirrors() {
         let aggressive = trait_field("trait.aggressive_play", 20);
@@ -3207,11 +3023,13 @@ mod tests {
                 detail: Some(RecordDetail {
                     summary,
                     fields: vec![aggressive.clone(), defensive.clone()],
+                    retirement_year: None,
                     communication: None,
                 }),
                 ..Browser::default()
             },
             staged: vec![Draft {
+                name_at_stage: "Test".into(),
                 edit: Edit {
                     kind: RecordKind::Athlete,
                     id: 15,
@@ -3228,5 +3046,165 @@ mod tests {
         assert_eq!(state.staged_value(&defensive), Some(json!(50)));
         assert!(trait_active(50));
         assert!(!trait_active(49));
+    }
+}
+
+#[cfg(test)]
+mod workspace_review_tests {
+    use super::*;
+    #[test]
+    fn rounded_financial_pair_does_not_hide_an_edit() {
+        let row = Change {
+            name: "Club".into(),
+            label: "field.balance".into(),
+            before: serde_json::json!(123.001),
+            after: serde_json::json!(123.002),
+        };
+        for lang in Locale::ALL {
+            let (before, after) = change_values(lang, &row);
+            assert_eq!(before, "123.001");
+            assert_eq!(after, "123.002");
+        }
+    }
+
+    fn page(page: usize, total: usize) -> Review {
+        let rows = (total - page * PREVIEW_PAGE_SIZE).min(PREVIEW_PAGE_SIZE);
+        Review {
+            kind: PreviewKind::Section,
+            token: 8,
+            affected: 2,
+            total,
+            page,
+            pages: total.div_ceil(PREVIEW_PAGE_SIZE),
+            acknowledged: false,
+            changes: vec![
+                Change {
+                    name: "P".into(),
+                    label: "field.stat.ego".into(),
+                    before: 1.into(),
+                    after: 2.into()
+                };
+                rows
+            ],
+        }
+    }
+
+    #[test]
+    fn page_replies_must_be_complete_and_belong_to_the_live_preview() {
+        let first = page(0, 35);
+        let next = page(1, 35);
+        assert!(first.valid(None));
+        assert!(next.valid(Some(&first)));
+        assert!(!page(2, 35).valid(Some(&first)));
+        assert!(!next.valid(None));
+        assert!(!page(1, 36).valid(Some(&first)));
+        let mut last = page(2, 35);
+        assert!(last.valid(Some(&next)));
+        last.token = 77;
+        assert!(!last.valid(Some(&next)));
+        last.token = 8;
+        last.affected = 4;
+        assert!(!last.valid(Some(&next)));
+        last.affected = 2;
+        last.changes.pop();
+        assert!(!last.valid(Some(&next)));
+    }
+
+    #[test]
+    fn acknowledgement_is_specific_to_the_last_page_and_one_way_actions() {
+        for kind in [
+            PreviewKind::Staged,
+            PreviewKind::Wages,
+            PreviewKind::Bulk,
+            PreviewKind::Section,
+        ] {
+            let mut r = page(0, 24);
+            r.kind = kind;
+            r.acknowledged = true;
+            assert!(r.apply_request().is_none());
+            let mut last = page(1, 24);
+            last.kind = kind;
+            assert!(last.apply_request().is_none());
+            last.acknowledged = true;
+            assert!(matches!(
+                last.apply_request(),
+                Some(Request::ConfirmReview { token: 8 })
+            ));
+            assert!(page(1, 24).apply_request().is_none());
+        }
+        for kind in [
+            PreviewKind::Release,
+            PreviewKind::Offer,
+            PreviewKind::Transfer,
+        ] {
+            let mut r = page(0, 1);
+            r.kind = kind;
+            assert!(r.apply_request().is_none());
+            r.acknowledged = true;
+            assert!(matches!(
+                r.apply_request(),
+                Some(Request::ConfirmReview { token: 8 })
+            ));
+        }
+        assert!(matches!(
+            page(0, 16).apply_request(),
+            Some(Request::Apply { token: 8 })
+        ));
+    }
+
+    #[test]
+    fn rejected_apply_preserves_economy_undo_but_uncertain_writes_clear_it() {
+        for (reason, keep) in [
+            ("stale_preview", true),
+            ("connection_error", true),
+            ("request_timeout", false),
+            ("rollback_failed_restore_backup", false),
+            ("readback_mismatch_restore_failed", false),
+        ] {
+            let mut s = State { wage_undo: Some((92, 3)), ..Default::default() };
+            s.reject(Some(PendingKind::Apply), reason);
+            assert_eq!(s.wage_undo, keep.then_some((92, 3)), "{reason}");
+        }
+    }
+
+    #[test]
+    fn timeouts_never_report_success_or_instruct_a_second_write() {
+        for kind in [
+            PendingKind::Support(1,true),
+            PendingKind::Apply,
+            PendingKind::Undo,
+            PendingKind::RosterMove(2),
+            PendingKind::RosterApply(2, 9),
+            PendingKind::ClubWrite(0, None, 1),
+            PendingKind::StaffWrite(1, None, 1, "ct_moved"),
+            PendingKind::GroupWrite(None, 24),
+        ] {
+            let mut state = State::default();
+            state.pending = Some(Pending {
+                serial: 4,
+                kind,
+                elapsed_us: 0,
+            });
+            state.request_failed("request_timeout");
+            assert!(matches!(
+                state.receipt,
+                Some(Receipt::Warning("write_unknown"))
+            ));
+            assert!(!state.accepts(4));
+            assert!(state.pending.is_none());
+        }
+        let mut state = State::default();
+        state.request_failed("request_timeout");
+        assert!(state.receipt.is_none());
+        state.request_failed("transfer_wage_failed");
+        assert!(matches!(
+            state.receipt,
+            Some(Receipt::Warning("transfer_wage_failed"))
+        ));
+        state.request_failed("readback_mismatch_restore_failed");
+        assert!(matches!(
+            state.receipt,
+            Some(Receipt::Warning("rollback_failed_restore_backup"))
+        ));
     }
 }

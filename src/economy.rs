@@ -14,12 +14,16 @@ pub(crate) struct BonusClause {
     property: &'static str,
 }
 
+pub(crate) const LEAGUE: &str = "contract.league_bonus";
+pub(crate) const RANK: &str = "contract.league_rank";
+
 // These enum variants and members are serialized by the 0.7.4 game build.
 pub(crate) const BONUS_CLAUSES: &[BonusClause] = &[
     BonusClause { key: "contract.pog_bonus", variant: "OnPog", property: "bonus" },
-    BonusClause { key: "contract.league_bonus", variant: "OnLeagueRank", property: "bonus" },
-    BonusClause { key: "contract.league_rank", variant: "OnLeagueRank", property: "rank" },
+    BonusClause { key: LEAGUE, variant: "OnLeagueRank", property: "bonus" },
+    BonusClause { key: RANK, variant: "OnLeagueRank", property: "rank" },
     BonusClause { key: "contract.match_bonus", variant: "OnMatch", property: "bonus" },
+    BonusClause { key: crate::fixtures::ID, variant:"OnMatch", property:"match_id" },
     BonusClause { key: "contract.win_bonus", variant: "OnWin", property: "bonus" },
 ];
 
@@ -45,7 +49,7 @@ impl BonusClause {
     pub(crate) fn field_value(self, incentives: &[Value]) -> Result<Value, &'static str> {
         self.clause_index(incentives)?.map_or(Ok(Value::Null), |index| {
             incentives[index].get(self.variant).and_then(|clause| clause.get(self.property))
-                .filter(|value| if self.is_rank() { value.is_u64() } else { value.is_number() })
+                .filter(|value| if self.is_rank() || self.key==crate::fixtures::ID { value.is_u64() } else { value.is_number() })
                 .cloned().ok_or("unsupported_contract_bonus")
         })
     }
@@ -53,7 +57,7 @@ impl BonusClause {
     fn new_clause(self, value: Value) -> Value {
         let entry = match self.variant {
             "OnLeagueRank" => serde_json::json!({ "bonus": value, "rank": 1 }),
-            "OnMatch" => serde_json::json!({ "bonus": value, "match_id": 0 }),
+            "OnMatch" => serde_json::json!({ "bonus": value, "match_id": null }),
             _ => serde_json::json!({ "bonus": value }),
         };
         serde_json::json!({ (self.variant): entry })
@@ -63,15 +67,25 @@ impl BonusClause {
         let index = self.clause_index(incentives)?;
         match (index, value) {
             (None, Value::Null) => Ok(()),
-            (None, _) if self.is_rank() => Err("unsupported_contract_bonus"),
+            (None, _) if self.is_rank() || self.key==crate::fixtures::ID => Err("unsupported_contract_bonus"),
             (None, _) => {
                 incentives.push(self.new_clause(value.clone()));
                 Ok(())
             }
             (Some(index), Value::Null) => {
                 let current = self.field_value(incentives)?;
-                // Undo an inserted clause only while its other properties still use the defaults.
-                if self.is_rank() || incentives[index] != self.new_clause(current) {
+                // Accept exactly the reviewed members. Never erase an unknown term.
+                let mut expected = self.new_clause(current);
+                if self.key == LEAGUE {
+                    let rank = incentives[index]["OnLeagueRank"]["rank"].as_u64()
+                        .filter(|n| (1..=10).contains(n)).ok_or("unsupported_contract_bonus")?;
+                    expected["OnLeagueRank"]["rank"] = Value::from(rank);
+                }
+                if self.key==crate::fixtures::AMOUNT {
+                    let id=incentives[index]["OnMatch"]["match_id"].as_u64().ok_or("unsupported_contract_bonus")?;
+                    expected["OnMatch"]["match_id"]=Value::from(id);
+                }
+                if self.is_rank() || self.key==crate::fixtures::ID || incentives[index] != expected {
                     return Err("contract_bonus_remove_conflict");
                 }
                 incentives.remove(index);
@@ -130,6 +144,7 @@ pub(crate) fn annual_wage(weekly: &Value) -> Option<f64> {
 struct ContractDate<'a> {
     day: &'a str,
     suffix: &'a str,
+    ordinal: u32,
 }
 
 impl<'a> ContractDate<'a> {
@@ -169,7 +184,10 @@ impl<'a> ContractDate<'a> {
         if !suffix.is_empty() && !valid_time(suffix) {
             return None;
         }
-        Some(Self { day, suffix })
+        let y = year - 1;
+        let ordinal = 365 * y + y / 4 - y / 100 + y / 400
+            + days[..month].iter().sum::<u32>() + day_number;
+        Some(Self { day, suffix, ordinal })
     }
 }
 
@@ -234,19 +252,30 @@ pub(crate) fn rewrite_contract_date(existing: &str, requested: &str) -> Option<S
     Some(format!("{}{}", requested.day, existing.suffix))
 }
 
+/// Difference between the two calendar dates. This is neither time left
+/// nor an inclusive count of paid days. Reject reversed clocks on one date.
+pub(crate) fn contract_span(start: &str, end: &str) -> Option<u32> {
+    let (start, end) = (ContractDate::parse(start)?, ContractDate::parse(end)?);
+    ordered(&start, &end).then(|| end.ordinal - start.ordinal)
+}
+
 /// Compares calendar days even when one input has no time precision. When
 /// both values have timestamps, a same-day end must also follow the start time.
 pub(crate) fn contract_dates_in_order(start: &str, end: &str) -> Option<bool> {
     let start = ContractDate::parse(start)?;
     let end = ContractDate::parse(end)?;
-    Some(match start.day.cmp(end.day) {
+    Some(ordered(&start, &end))
+}
+
+fn ordered(start: &ContractDate<'_>, end: &ContractDate<'_>) -> bool {
+    match start.ordinal.cmp(&end.ordinal) {
         std::cmp::Ordering::Less => true,
         std::cmp::Ordering::Greater => false,
         std::cmp::Ordering::Equal if !start.suffix.is_empty() && !end.suffix.is_empty() => {
             time_order(start.suffix) <= time_order(end.suffix)
         }
         std::cmp::Ordering::Equal => true,
-    })
+    }
 }
 
 fn time_order(suffix: &str) -> (&str, &str) {
@@ -327,6 +356,7 @@ impl TransferQuote {
         (wage.as_f64()? >= 0.0).then_some(wage)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_date(&self) -> Option<&str> {
         self.contract
             .get("InContract")?
@@ -345,6 +375,7 @@ impl TransferQuote {
 
     /// Fee recorded on the existing signed contract. It is historic contract
     /// data and does not establish the amount of the proposed transaction.
+    #[cfg(test)]
     pub(crate) fn stored_fee(&self) -> Option<&Value> {
         let stored = self.contract.get("InContract")?.get("transfer_fee")?;
         (stored.as_f64()? >= 0.0).then_some(stored)

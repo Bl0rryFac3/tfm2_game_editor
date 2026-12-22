@@ -1,13 +1,22 @@
+mod support;
 mod career_rules;
 mod client;
 mod communication;
 mod economy;
+mod archive;
+mod fixtures;
+mod bulk;
+mod club;
+mod contract_wire;
+mod draft_favorites;
 mod i18n;
 mod performance;
 mod protocol;
 mod records;
+mod roster;
 mod roster_browse;
 mod server;
+mod staff;
 mod signing_policy;
 
 use mod_api_stable::{LogLevel, StableHost, StableMod};

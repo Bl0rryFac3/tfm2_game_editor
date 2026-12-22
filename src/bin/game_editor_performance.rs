@@ -1,8 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(any(windows, test))]
-#[allow(dead_code)]
-#[path = "../performance.rs"]
+#[path = "../performance_helper.rs"]
 mod performance;
 
 #[cfg(windows)]
